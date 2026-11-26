@@ -23,9 +23,25 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def resolve_path_token(raw_path: str) -> Path:
-    """Expand USER_HOME and WORKSPACE placeholders into concrete Paths."""
+    """Expand USER_HOME, WORKSPACE, and Windows Known-Folder placeholders into concrete Paths."""
+    from tools.locations import get_known_folder
+
     home = str(Path.home())
     ws = str(PROJECT_ROOT)
+    known_map = {
+        "USER_HOME\\Desktop": str(get_known_folder("desktop")),
+        "USER_HOME/Desktop": str(get_known_folder("desktop")),
+        "USER_HOME\\Documents": str(get_known_folder("documents")),
+        "USER_HOME/Documents": str(get_known_folder("documents")),
+        "USER_HOME\\Downloads": str(get_known_folder("downloads")),
+        "USER_HOME/Downloads": str(get_known_folder("downloads")),
+        "USER_HOME\\Pictures": str(get_known_folder("pictures")),
+        "USER_HOME/Pictures": str(get_known_folder("pictures")),
+    }
+    for token, actual in known_map.items():
+        if raw_path.startswith(token):
+            rest = raw_path[len(token) :].lstrip("\\/")
+            return (Path(actual) / rest).resolve() if rest else Path(actual).resolve()
     expanded = raw_path.replace("USER_HOME", home).replace("WORKSPACE", ws)
     return Path(expanded).resolve()
 

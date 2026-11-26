@@ -38,7 +38,7 @@ def test_ambiguous_command_triggers_clarify_status(tmp_path: Path):
 
     task = assistant.handle_user_message("Adhi remove cheyyi")
     assert task.status == TaskStatus.WAITING_INPUT
-    assert "filename" in task.final_response.lower()
+    assert "name" in task.final_response.lower() or "filename" in task.final_response.lower()
 
 
 def test_multi_step_plan_executes_real_tools_and_verifies(tmp_path: Path):

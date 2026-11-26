@@ -30,7 +30,11 @@ TOOL_RISK_MAP: dict[str, RiskLevel] = {
     "app_open": RiskLevel.LOW,
     "app_list": RiskLevel.LOW,
     "folder_open": RiskLevel.LOW,
+    "folder_create": RiskLevel.LOW,
     "file_open": RiskLevel.LOW,
+    "file_create": RiskLevel.LOW,
+    "item_open": RiskLevel.LOW,
+    "file_copy": RiskLevel.LOW,
     "file_search": RiskLevel.LOW,
     "file_analyze": RiskLevel.LOW,
     "screenshot": RiskLevel.LOW,
@@ -122,6 +126,9 @@ class PermissionManager:
             if details.get("overwrite_existing", False):
                 return RiskLevel.MEDIUM
 
+        if action_name == "file_create" and details.get("overwrite_existing", False):
+            return RiskLevel.HIGH
+
         if action_name == "coding_create_project" and details.get("exists", False):
             return RiskLevel.HIGH
 
@@ -152,6 +159,8 @@ class PermissionManager:
                 "file_delete",
                 "file_move",
                 "file_rename",
+                "file_create",
+                "folder_create",
                 "coding_write_file",
             ):
                 msg = f"Blocked protected system path: {p}"

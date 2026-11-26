@@ -229,26 +229,34 @@ class ApplicationController:
         )
 
     def resolve_folder_shortcut(self, raw_path: str) -> Path:
-        home = Path.home()
-        aliases = {
-            "home": home,
-            "desktop": home / "Desktop",
-            "downloads": home / "Downloads",
-            "download": home / "Downloads",
-            "documents": home / "Documents",
-            "docs": home / "Documents",
-            "pictures": home / "Pictures",
-            "music": home / "Music",
-            "videos": home / "Videos",
-            "projects": self.settings.get_workspace_dir(),
-        }
-        key = raw_path.strip().lower()
-        if key in aliases:
-            return aliases[key].resolve()
-        return Path(raw_path).expanduser().resolve()
+        from tools.locations import resolve_location
+
+        resolved, _ = resolve_location(
+            raw_path,
+            workspace_dir=self.settings.get_workspace_dir(),
+            default_location=str(self.settings.get("app.default_creation_location", "desktop")),
+        )
+        return resolved
 
     def open_folder(self, path_or_alias: str) -> AppLaunchResult:
         folder = self.resolve_folder_shortcut(path_or_alias)
+        if (not folder.exists() or not folder.is_dir()) and any(
+            seg in str(folder).lower() for seg in ("desktop", "documents", "pictures", "downloads")
+        ):
+            # Safe error recovery: re-resolve via Windows Known Folders if caller passed C:\Users\<user>\Desktop
+            from tools.locations import get_known_folder
+            for known in ("desktop", "documents", "pictures", "downloads"):
+                marker = f"\\{known}"
+                low_str = str(folder).lower()
+                if marker in low_str:
+                    idx = low_str.index(marker)
+                    tail = str(folder)[idx + len(marker) :].lstrip("\\/")
+                    base = get_known_folder(known)
+                    candidate = (base / tail).resolve() if tail else base
+                    if candidate.exists() and candidate.is_dir():
+                        folder = candidate
+                        break
+
         if not folder.exists() or not folder.is_dir():
             return AppLaunchResult(ok=False, message=f"Folder does not exist: {folder}")
         decision = self.permissions.check_and_confirm(

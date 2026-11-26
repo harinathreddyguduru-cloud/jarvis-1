@@ -29,7 +29,7 @@ class UiBridge(QObject):
     """Thread-safe signal bridge from background workers to Qt GUI thread."""
 
     task_updated = Signal(object)
-    assistant_reply = Signal(str)
+    assistant_reply = Signal(str, str)
     system_notice = Signal(str)
     mic_level = Signal(float)
     listen_state = Signal(str, bool, str)
@@ -197,7 +197,8 @@ class MainWindow(QMainWindow):
                 task = self.assistant.handle_user_message(
                     text, status_cb=lambda s: self.bridge.listen_state.emit(s, True, "#22D3EE")
                 )
-                self.bridge.assistant_reply.emit(task.final_response)
+                spoken = task.spoken_response or task.final_response
+                self.bridge.assistant_reply.emit(task.final_response, spoken)
             finally:
                 self._busy = False
                 self.bridge.listen_state.emit("Idle", False, "#22D3EE")
@@ -211,10 +212,11 @@ class MainWindow(QMainWindow):
             self._refresh_reminders_ui()
             self.settings_panel.refresh_memories()
 
-    def _on_assistant_reply(self, reply: str) -> None:
-        if reply:
-            self.chat_panel.append_message("assistant", reply)
-            self.assistant.tts.speak(reply, blocking=False)
+    def _on_assistant_reply(self, display_reply: str, spoken_reply: str) -> None:
+        if display_reply:
+            self.chat_panel.append_message("assistant", display_reply)
+        if spoken_reply:
+            self.assistant.tts.speak(spoken_reply, blocking=False)
 
     def _stop_active_task(self) -> None:
         self.assistant.task_manager.cancel_active_task()

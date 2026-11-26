@@ -153,12 +153,19 @@ class SettingsPanel(QScrollArea):
         self.browser_cb.addItem("Brave Browser (Preferred)", "brave")
         self.browser_cb.addItem("Microsoft Edge", "edge")
 
+        self.default_loc_cb = QComboBox()
+        self.default_loc_cb.addItem("Desktop (Windows / OneDrive)", "desktop")
+        self.default_loc_cb.addItem("JARVIS Workspace (projects/)", "projects")
+        self.default_loc_cb.addItem("Documents", "documents")
+        self.default_loc_cb.addItem("Downloads", "downloads")
+
         self.auto_low_chk = QCheckBox("Auto-approve LOW risk actions (search, open apps, read files)")
         self.confirm_med_chk = QCheckBox("Ask permission for MEDIUM risk actions (install deps, move files, close apps)")
         self.confirm_high_chk = QCheckBox("Always require explicit approval for HIGH risk actions (delete, overwrite, forms)")
         self.startup_chk = QCheckBox("Launch JARVIS automatically on Windows sign-in")
 
         s_form.addRow("Default Browser:", self.browser_cb)
+        s_form.addRow("Default Creation Location:", self.default_loc_cb)
         s_form.addRow("", self.auto_low_chk)
         s_form.addRow("", self.confirm_med_chk)
         s_form.addRow("", self.confirm_high_chk)
@@ -241,6 +248,7 @@ class SettingsPanel(QScrollArea):
         self.wake_word_edit.setText(str(self.settings.get("voice.wake_word", "jarvis")))
 
         self._select_data(self.browser_cb, self.settings.get("browser.preferred", "brave"))
+        self._select_data(self.default_loc_cb, self.settings.get("app.default_creation_location", "desktop"))
         self.auto_low_chk.setChecked(bool(self.settings.get("security.auto_approve_low_risk", True)))
         self.confirm_med_chk.setChecked(bool(self.settings.get("security.confirm_medium_risk", True)))
         self.confirm_high_chk.setChecked(bool(self.settings.get("security.confirm_high_risk", True)))
@@ -269,6 +277,7 @@ class SettingsPanel(QScrollArea):
         self.settings.set("voice.wake_word", self.wake_word_edit.text().strip().lower() or "jarvis", persist=False)
 
         self.settings.set("browser.preferred", self.browser_cb.currentData(), persist=False)
+        self.settings.set("app.default_creation_location", self.default_loc_cb.currentData(), persist=False)
         self.settings.set("security.auto_approve_low_risk", self.auto_low_chk.isChecked(), persist=False)
         self.settings.set("security.confirm_medium_risk", self.confirm_med_chk.isChecked(), persist=False)
         self.settings.set("security.confirm_high_risk", self.confirm_high_chk.isChecked(), persist=False)

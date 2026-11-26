@@ -12,10 +12,13 @@ from ai.prompts import JARVIS_PERSONA_PROMPT
 from automation.application_control import ApplicationController
 from automation.browser_control import BrowserController
 from config.settings import SettingsManager
+from core.context_manager import ContextTracker
+from core.intent import parse_structured_intent
 from core.logger import log_action
 from core.permissions import PermissionManager
 from core.planner import TaskPlanner
 from core.router import ToolRouter
+from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStatus
 from memory.conversation_manager import ConversationManager
 from memory.database import Database
@@ -41,6 +44,7 @@ class JarvisAssistant:
         self.db = Database(self.settings.get_data_dir() / "jarvis.db")
         self.memory = MemoryManager(self.db)
         self.conversations = ConversationManager(self.db)
+        self.context = ContextTracker(self.db)
         self.reminders = ReminderManager(self.db)
         self.permissions = PermissionManager(self.settings)
         self.task_manager = TaskManager()
@@ -64,6 +68,7 @@ class JarvisAssistant:
             file_search=self.file_search,
             file_manager=self.file_manager,
             coding_agent=self.coding_agent,
+            context=self.context,
         )
 
         self.microphone = MicrophoneRecorder()
@@ -86,6 +91,7 @@ class JarvisAssistant:
                 if cancelled
                 else "Currently running tasks ఏమీ లేవు."
             )
+            task.spoken_response = "Task stop చేశాను." if cancelled else "Running tasks ఏమీ లేవు."
             self.task_manager.update_task(task)
             return task
 
@@ -96,40 +102,68 @@ class JarvisAssistant:
         task.status = TaskStatus.PLANNING
         self.task_manager.update_task(task)
         if status_cb:
-            status_cb("Planning task...")
+            status_cb("Understanding request...")
 
-        history = self.conversations.get_recent_messages(limit=10)
-        mem_ctx = self.memory.build_context_snippet()
         lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
 
-        decision = self.planner.plan(
-            user_text=text,
-            conversation_history=history,
-            memory_context=mem_ctx,
-            language_mode=lang_mode,
-        )
+        # Stage 1: Structured Intent & Context Resolution
+        intent = parse_structured_intent(text, self.context)
+        if intent.handled and intent.action == "clarify":
+            task.status = TaskStatus.WAITING_INPUT
+            task.final_response = intent.clarify_message
+            task.spoken_response = intent.clarify_message
+            self.task_manager.update_task(task)
+            self.conversations.add_message("assistant", task.final_response, language=lang_style)
+            return task
+
+        from core.planner import PlanDecision, PlannedStep
+
+        used_structured_intent = False
+        if intent.handled and intent.steps:
+            used_structured_intent = True
+            decision = PlanDecision(
+                plan_type="plan",
+                reply="",
+                steps=[PlannedStep(title=s.title, tool=s.tool, args=s.args) for s in intent.steps],
+                model_used="",
+            )
+        else:
+            history = self.conversations.get_recent_messages(limit=10)
+            mem_ctx = self.memory.build_context_snippet()
+            ctx_summary = self.context.to_prompt_summary()
+            combined_ctx = "\n\n".join(part for part in (mem_ctx, f"ACTIVE SESSION CONTEXT:\n{ctx_summary}" if ctx_summary else "") if part)
+
+            decision = self.planner.plan(
+                user_text=text,
+                conversation_history=history,
+                memory_context=combined_ctx,
+                language_mode=lang_mode,
+            )
 
         if decision.plan_type == "error":
             task.status = TaskStatus.FAILED
             task.error = decision.reply
             task.final_response = decision.reply
+            task.spoken_response = format_spoken_response(text, task, [], lang_style)
             self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_mode)
+            self.conversations.add_message("assistant", decision.reply, language=lang_style)
             self.memory.record_task(task.task_id, text, task.status.value, decision.reply)
             return task
 
         if decision.plan_type == "clarify":
             task.status = TaskStatus.WAITING_INPUT
             task.final_response = decision.reply
+            task.spoken_response = format_spoken_response(text, task, [], lang_style)
             self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_mode)
+            self.conversations.add_message("assistant", decision.reply, language=lang_style)
             return task
 
         if decision.plan_type == "chat":
             task.status = TaskStatus.COMPLETED
             task.final_response = decision.reply
+            task.spoken_response = format_spoken_response(text, task, [], lang_style)
             self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_mode)
+            self.conversations.add_message("assistant", decision.reply, language=lang_style)
             self.memory.record_task(task.task_id, text, task.status.value, decision.reply)
             return task
 
@@ -145,6 +179,7 @@ class JarvisAssistant:
         self.task_manager.update_task(task)
 
         step_outputs: list[str] = []
+        tool_records: list[tuple[str, bool, object, str]] = []
         any_failed = False
 
         for idx, step in enumerate(task.steps):
@@ -152,8 +187,9 @@ class JarvisAssistant:
                 step.status = StepStatus.SKIPPED
                 task.status = TaskStatus.CANCELLED
                 task.final_response = "Task cancelled as requested."
+                task.spoken_response = "Task cancel చేశాను." if lang_style != "english" else "Task cancelled."
                 self.task_manager.update_task(task)
-                self.conversations.add_message("assistant", task.final_response, language=lang_mode)
+                self.conversations.add_message("assistant", task.final_response, language=lang_style)
                 return task
 
             task.current_step_index = idx
@@ -166,6 +202,7 @@ class JarvisAssistant:
             res = self.router.execute(step.tool, step.args, progress_cb=status_cb)
             step.result = res.summary
             step.verification = res.verification
+            tool_records.append((step.tool, res.ok, res.data, res.summary))
             if res.ok:
                 step.status = StepStatus.DONE
             else:
@@ -173,21 +210,30 @@ class JarvisAssistant:
                 step.error = res.summary
                 any_failed = True
             self.task_manager.update_task(task)
-            step_outputs.append(f"Step {idx + 1} ({step.title}) [{'OK' if res.ok else 'FAILED'}]:\n{res.summary}")
+            step_outputs.append(res.summary if used_structured_intent else f"Step {idx + 1} ({step.title}) [{'OK' if res.ok else 'FAILED'}]:\n{res.summary}")
 
         if task.is_cancelled:
             task.status = TaskStatus.CANCELLED
             task.final_response = "Task stopped safely."
+            task.spoken_response = "Task stop చేశాను." if lang_style != "english" else "Task stopped safely."
             self.task_manager.update_task(task)
             return task
 
-        # Synthesize truthful final response strictly from verified tool outputs
-        final_reply = self._synthesize_response(text, step_outputs, decision.model_used, lang_mode)
+        # Synthesize detailed visual response & separate concise spoken response
+        if used_structured_intent and len(tool_records) == 1 and tool_records[0][0] in (
+            "folder_create", "file_create", "open_item", "folder_open", "file_open",
+            "delete_item", "rename_item", "move_item", "copy_item", "browser_open", "app_open", "file_search",
+        ):
+            final_reply = "\n\n".join(step_outputs)
+        else:
+            final_reply = self._synthesize_response(text, step_outputs, decision.model_used, lang_mode)
+
         task.current_tool = ""
         task.status = TaskStatus.FAILED if (any_failed and len(step_outputs) == 1) else TaskStatus.COMPLETED
         task.final_response = final_reply
+        task.spoken_response = format_spoken_response(text, task, tool_records, lang_style)
         self.task_manager.update_task(task)
-        self.conversations.add_message("assistant", final_reply, language=lang_mode)
+        self.conversations.add_message("assistant", final_reply, language=lang_style)
         self.memory.record_task(task.task_id, text, task.status.value, final_reply[:300])
         log_action("task_complete", task.status.value, {"task_id": task.task_id, "steps": len(task.steps)})
         return task

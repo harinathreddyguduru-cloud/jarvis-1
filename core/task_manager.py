@@ -50,6 +50,7 @@ class JarvisTask:
     current_tool: str = ""
     error: str = ""
     final_response: str = ""
+    spoken_response: str = ""
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)

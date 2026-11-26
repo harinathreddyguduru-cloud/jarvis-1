@@ -3,6 +3,7 @@
     "name": "JARVIS",
     "version": "1.0.0",
     "workspace_dir": "projects",
+    "default_creation_location": "desktop",
     "data_dir": "data",
     "logs_dir": "logs",
     "theme": "dark_cyan",

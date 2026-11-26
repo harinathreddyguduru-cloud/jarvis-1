@@ -138,13 +138,11 @@ class FileSearchTool:
         )
 
     def _resolve_folder(self, raw: str) -> Path:
-        home = Path.home()
-        aliases = {
-            "desktop": home / "Desktop",
-            "downloads": home / "Downloads",
-            "documents": home / "Documents",
-            "pictures": home / "Pictures",
-            "projects": self.settings.get_workspace_dir(),
-        }
-        key = raw.strip().lower()
-        return aliases.get(key, Path(raw).expanduser()).resolve()
+        from tools.locations import resolve_location
+
+        resolved, _ = resolve_location(
+            raw,
+            workspace_dir=self.settings.get_workspace_dir(),
+            default_location=str(self.settings.get("app.default_creation_location", "desktop")),
+        )
+        return resolved

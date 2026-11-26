@@ -33,7 +33,14 @@ AVAILABLE TOOLS (ONLY use these exact tool names and argument shapes):
 - app_open(app_name: str) -> Open a Windows application by name (e.g., "notepad", "calculator", "vscode", "brave", "edge").
 - app_close(app_name: str) -> Close a running application safely (MEDIUM risk).
 - folder_open(path: str) -> Open a folder in Windows File Explorer (supports shortcuts like "downloads", "documents", "desktop", "projects").
+- folder_create(name: str, location: str = "") -> Create a new folder at a known location ("desktop", "documents", "downloads", "projects", "current", or explicit path). Never asks for location if default or context is usable.
 - file_open(path: str) -> Open a file with its default Windows app.
+- file_create(name: str, location: str = "", content: str = "") -> Create a new file (auto-defaults missing extension to .txt).
+- open_item(target: str, kind: str = "auto") -> Locate and open a file, folder, or pronoun reference ("it", "that") using recent context first, then permitted search.
+- delete_item(target: str, kind: str = "auto") -> Move a file or folder (or context reference like "it") to the Recycle Bin (HIGH risk — always confirms).
+- rename_item(target: str, new_name: str) -> Rename a file or folder (MEDIUM risk).
+- move_item(target: str, destination: str) -> Move a file or folder to destination (MEDIUM risk).
+- copy_item(target: str, destination: str) -> Copy a file or folder to destination.
 - system_info(detail: str = "summary") -> Get CPU, RAM, disk, GPU, battery, and OS info.
 - screenshot(name: str = "capture") -> Capture the desktop screen and save a PNG file.
 - browser_open(browser: str = "brave", url: str = "") -> Launch Brave (default) or Edge and optionally open a URL.

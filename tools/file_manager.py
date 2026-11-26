@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -13,6 +14,9 @@ from send2trash import send2trash
 from config.settings import SettingsManager
 from core.permissions import PermissionManager
 from core.verification import verify_file_exists, verify_file_removed
+from tools.locations import get_known_folder, resolve_location
+
+INVALID_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*]+')
 
 TEMP_EXTENSIONS = {".tmp", ".temp", ".log", ".bak", ".old", ".crdownload", ".part"}
 INSTALLER_EXTENSIONS = {".msi", ".exe"}
@@ -66,17 +70,238 @@ class FileManagerTool:
         self.settings = settings
         self.permissions = permissions
 
-    def resolve_folder(self, folder: str) -> Path:
-        home = Path.home()
-        aliases = {
-            "downloads": home / "Downloads",
-            "download": home / "Downloads",
-            "desktop": home / "Desktop",
-            "documents": home / "Documents",
-            "pictures": home / "Pictures",
-            "projects": self.settings.get_workspace_dir(),
+    def resolve_folder(self, folder: str, current_dir: Path | None = None) -> Path:
+        resolved, _ = resolve_location(
+            folder,
+            workspace_dir=self.settings.get_workspace_dir(),
+            default_location=str(self.settings.get("app.default_creation_location", "desktop")),
+            current_dir=current_dir,
+        )
+        return resolved
+
+    @staticmethod
+    def _sanitize_item_name(name: str) -> str:
+        cleaned = INVALID_WIN_CHARS_RE.sub("_", name.strip()).strip(" .")
+        return cleaned
+
+    def _recover_parent_dir(self, parent_dir: Path) -> Path:
+        """If a hardcoded path like C:\\Users\\<user>\\Desktop fails, recover via Windows Known Folders."""
+        if parent_dir.exists() and parent_dir.is_dir():
+            return parent_dir
+        low = str(parent_dir).lower()
+        for known in ("desktop", "documents", "downloads", "pictures", "videos", "music"):
+            marker = f"\\{known}"
+            if marker in low:
+                idx = low.index(marker)
+                tail = str(parent_dir)[idx + len(marker) :].lstrip("\\/")
+                real_base = get_known_folder(known)
+                candidate = (real_base / tail).resolve() if tail else real_base
+                if candidate.exists() or real_base.exists():
+                    return candidate
+        return parent_dir
+
+    def create_folder(
+        self,
+        name: str,
+        location: str = "",
+        current_dir: Path | None = None,
+    ) -> dict:
+        clean_name = self._sanitize_item_name(name)
+        if not clean_name:
+            return {"ok": False, "path": "", "name": name, "location_label": "", "already_exists": False, "message": "Folder name is empty or invalid."}
+
+        default_loc = str(self.settings.get("app.default_creation_location", "desktop"))
+        parent_dir, loc_label = resolve_location(
+            location,
+            workspace_dir=self.settings.get_workspace_dir(),
+            default_location=default_loc,
+            current_dir=current_dir,
+        )
+        parent_dir = self._recover_parent_dir(parent_dir)
+        target = (parent_dir / clean_name).resolve()
+
+        decision = self.permissions.check_and_confirm(
+            "folder_create",
+            f"Create folder '{clean_name}' in {loc_label} ({parent_dir})",
+            details={"name": clean_name, "location": loc_label},
+            affected_paths=[str(target)],
+        )
+        if not decision.approved:
+            return {"ok": False, "path": str(target), "name": clean_name, "location_label": loc_label, "already_exists": False, "message": decision.reason}
+
+        if target.exists():
+            if target.is_dir():
+                return {
+                    "ok": True,
+                    "path": str(target),
+                    "name": clean_name,
+                    "location_label": loc_label,
+                    "already_exists": True,
+                    "message": f"Folder '{clean_name}' already exists at {target}.",
+                }
+            return {
+                "ok": False,
+                "path": str(target),
+                "name": clean_name,
+                "location_label": loc_label,
+                "already_exists": False,
+                "message": f"A file named '{clean_name}' already exists at {target}.",
+            }
+
+        # Limited retry with Windows Known Folder recovery
+        last_err = ""
+        for attempt in range(2):
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                if target.exists() and target.is_dir():
+                    return {
+                        "ok": True,
+                        "path": str(target),
+                        "name": clean_name,
+                        "location_label": loc_label,
+                        "already_exists": False,
+                        "message": f"Created folder '{clean_name}' at {target}.",
+                    }
+            except OSError as exc:
+                last_err = str(exc)
+                if attempt == 0:
+                    recovered_parent = self._recover_parent_dir(parent_dir)
+                    if recovered_parent != parent_dir:
+                        parent_dir = recovered_parent
+                        target = (parent_dir / clean_name).resolve()
+                        continue
+                break
+
+        return {
+            "ok": False,
+            "path": str(target),
+            "name": clean_name,
+            "location_label": loc_label,
+            "already_exists": False,
+            "message": f"Could not create folder '{clean_name}' at {target}: {last_err or 'verification failed'}",
         }
-        return aliases.get(folder.strip().lower(), Path(folder).expanduser()).resolve()
+
+    def create_file(
+        self,
+        name: str,
+        location: str = "",
+        current_dir: Path | None = None,
+        content: str = "",
+        default_ext: str = ".txt",
+        overwrite: bool = False,
+    ) -> dict:
+        clean_name = self._sanitize_item_name(name)
+        if not clean_name:
+            return {"ok": False, "path": "", "name": name, "location_label": "", "default_ext_applied": False, "message": "File name is empty or invalid."}
+
+        default_ext_applied = False
+        if not Path(clean_name).suffix:
+            clean_name = f"{clean_name}{default_ext}"
+            default_ext_applied = True
+
+        default_loc = str(self.settings.get("app.default_creation_location", "desktop"))
+        parent_dir, loc_label = resolve_location(
+            location,
+            workspace_dir=self.settings.get_workspace_dir(),
+            default_location=default_loc,
+            current_dir=current_dir,
+        )
+        parent_dir = self._recover_parent_dir(parent_dir)
+        target = (parent_dir / clean_name).resolve()
+
+        already_exists = target.exists() and target.is_file()
+        if already_exists and not overwrite:
+            ov_decision = self.permissions.check_and_confirm(
+                "file_create",
+                f"File '{clean_name}' already exists at {target}. Overwrite it?",
+                details={"overwrite_existing": True, "path": str(target)},
+                affected_paths=[str(target)],
+            )
+            if not ov_decision.approved:
+                return {
+                    "ok": False,
+                    "path": str(target),
+                    "name": clean_name,
+                    "location_label": loc_label,
+                    "default_ext_applied": default_ext_applied,
+                    "already_exists": True,
+                    "message": f"File '{clean_name}' already exists at {target} and overwrite was not approved.",
+                }
+        else:
+            decision = self.permissions.check_and_confirm(
+                "file_create",
+                f"Create file '{clean_name}' in {loc_label} ({parent_dir})",
+                details={"name": clean_name, "location": loc_label, "overwrite_existing": already_exists},
+                affected_paths=[str(target)],
+            )
+            if not decision.approved:
+                return {
+                    "ok": False,
+                    "path": str(target),
+                    "name": clean_name,
+                    "location_label": loc_label,
+                    "default_ext_applied": default_ext_applied,
+                    "already_exists": already_exists,
+                    "message": decision.reason,
+                }
+
+        last_err = ""
+        for attempt in range(2):
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                ver = verify_file_exists(target)
+                if ver.ok:
+                    return {
+                        "ok": True,
+                        "path": str(target),
+                        "name": clean_name,
+                        "location_label": loc_label,
+                        "default_ext_applied": default_ext_applied,
+                        "already_exists": False,
+                        "message": f"Created file '{clean_name}' at {target}.",
+                    }
+            except OSError as exc:
+                last_err = str(exc)
+                if attempt == 0:
+                    recovered_parent = self._recover_parent_dir(parent_dir)
+                    if recovered_parent != parent_dir:
+                        parent_dir = recovered_parent
+                        target = (parent_dir / clean_name).resolve()
+                        continue
+                break
+
+        return {
+            "ok": False,
+            "path": str(target),
+            "name": clean_name,
+            "location_label": loc_label,
+            "default_ext_applied": default_ext_applied,
+            "already_exists": False,
+            "message": f"Could not create file '{clean_name}': {last_err or 'verification failed'}",
+        }
+
+    def copy_file(self, src: str, dst_folder: str, current_dir: Path | None = None) -> tuple[bool, str, str]:
+        src_p = Path(src).resolve()
+        dst_dir = self.resolve_folder(dst_folder, current_dir=current_dir)
+        if not src_p.exists():
+            return False, "", f"Source not found: {src_p}"
+        dst_p = dst_dir / src_p.name
+        decision = self.permissions.check_and_confirm(
+            "file_copy",
+            f"Copy '{src_p.name}' to '{dst_dir}'",
+            affected_paths=[str(src_p), str(dst_p)],
+        )
+        if not decision.approved:
+            return False, "", decision.reason
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        if src_p.is_dir():
+            shutil.copytree(str(src_p), str(dst_p), dirs_exist_ok=False)
+            ok = dst_p.exists() and dst_p.is_dir()
+            return ok, str(dst_p), f"Copied folder to {dst_p}." if ok else "Copy verification failed."
+        shutil.copy2(str(src_p), str(dst_p))
+        ver = verify_file_exists(dst_p)
+        return ver.ok, str(dst_p), ver.message
 
     def analyze_cleanup(self, folder: str = "downloads", large_mb: int = 100) -> CleanupReport:
         target = self.resolve_folder(folder)

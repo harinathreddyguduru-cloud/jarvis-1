@@ -86,6 +86,17 @@ class Database:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS context_entities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    parent_path TEXT DEFAULT '',
+                    location_label TEXT DEFAULT '',
+                    action TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                );
                 """
             )
             conn.commit()
