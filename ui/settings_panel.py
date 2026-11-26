@@ -1,0 +1,349 @@
+"""Functional Settings, Model Manager, Voice Config, Security, and Memory UI panel."""
+
+from __future__ import annotations
+
+import winreg
+from pathlib import Path
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ai.model_manager import RECOMMENDED_MODELS
+from config.settings import PROJECT_ROOT, SettingsManager
+from memory.memory_manager import MemoryManager
+from voice.speech_synthesis import PIPER_TELUGU_CATALOG
+
+
+class SettingsPanel(QScrollArea):
+    """Comprehensive settings and local memory management panel."""
+
+    settings_changed = Signal()
+    pull_model_requested = Signal(str)
+    download_piper_requested = Signal(str)
+    test_voice_requested = Signal()
+
+    def __init__(
+        self,
+        settings: SettingsManager,
+        memory: MemoryManager,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.memory = memory
+        self.setWidgetResizable(True)
+
+        container = QWidget()
+        self.setWidget(container)
+        root = QVBoxLayout(container)
+        root.setSpacing(12)
+
+        # 1. AI Model Settings
+        ai_grp = QGroupBox("Local AI Models (Ollama)")
+        ai_form = QFormLayout(ai_grp)
+        self.main_model_cb = QComboBox()
+        self.main_model_cb.setEditable(True)
+        self.coding_model_cb = QComboBox()
+        self.coding_model_cb.setEditable(True)
+        self.fallback_model_cb = QComboBox()
+        self.fallback_model_cb.setEditable(True)
+
+        self.pull_target_cb = QComboBox()
+        for rec in RECOMMENDED_MODELS:
+            self.pull_target_cb.addItem(f"{rec.name} (~{rec.approx_size_gb:.2f} GB) - {rec.role}", rec.name)
+
+        pull_row = QHBoxLayout()
+        self.pull_btn = QPushButton("Download Selected Model")
+        self.pull_btn.setObjectName("PrimaryBtn")
+        self.pull_btn.clicked.connect(self._on_pull_clicked)
+        self.refresh_models_btn = QPushButton("Refresh")
+        pull_row.addWidget(self.pull_target_cb, stretch=1)
+        pull_row.addWidget(self.pull_btn)
+        pull_row.addWidget(self.refresh_models_btn)
+
+        self.pull_progress = QProgressBar()
+        self.pull_progress.setRange(0, 100)
+        self.pull_progress.setValue(0)
+        self.pull_status_lbl = QLabel("Ready.")
+        self.pull_status_lbl.setObjectName("MutedLabel")
+
+        ai_form.addRow("Main Model:", self.main_model_cb)
+        ai_form.addRow("Coding Model:", self.coding_model_cb)
+        ai_form.addRow("Fallback Model:", self.fallback_model_cb)
+        ai_form.addRow("Install Model:", pull_row)
+        ai_form.addRow("Download Status:", self.pull_progress)
+        ai_form.addRow("", self.pull_status_lbl)
+        root.addWidget(ai_grp)
+
+        # 2. Voice & Language Settings
+        v_grp = QGroupBox("Voice & Telugu-English Preferences")
+        v_form = QFormLayout(v_grp)
+
+        self.lang_mode_cb = QComboBox()
+        self.lang_mode_cb.addItem("Telugu + English Mix (Natural AP)", "telugu_english_mix")
+        self.lang_mode_cb.addItem("English (India)", "english")
+        self.lang_mode_cb.addItem("Telugu", "telugu")
+
+        self.tts_engine_cb = QComboBox()
+        self.tts_engine_cb.addItem("Auto (Edge Neural if online, Piper+SAPI offline)", "auto")
+        self.tts_engine_cb.addItem("Offline Only (Piper Telugu + Windows SAPI)", "piper_offline")
+        self.tts_engine_cb.addItem("Free Edge Neural TTS (Best Telugu+English accent, online)", "edge_tts")
+        self.tts_engine_cb.addItem("Windows SAPI Only (Offline English)", "windows_sapi")
+
+        self.en_voice_cb = QComboBox()
+        self.te_voice_cb = QComboBox()
+        for vname in PIPER_TELUGU_CATALOG:
+            self.te_voice_cb.addItem(f"{vname} (~60 MB offline)", vname)
+
+        piper_row = QHBoxLayout()
+        piper_row.addWidget(self.te_voice_cb, stretch=1)
+        self.dl_piper_btn = QPushButton("Download Piper Telugu Voice")
+        self.dl_piper_btn.clicked.connect(
+            lambda: self.download_piper_requested.emit(self.te_voice_cb.currentData())
+        )
+        piper_row.addWidget(self.dl_piper_btn)
+
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(0.6, 1.8)
+        self.speed_spin.setSingleStep(0.1)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+
+        self.ptt_chk = QCheckBox("Push-to-Talk mode (Hold button to speak)")
+        self.wake_chk = QCheckBox("Enable passive Wake Word ('Jarvis')")
+        self.wake_word_edit = QLineEdit()
+
+        test_voice_btn = QPushButton("Test Andhra Telugu + English Voice")
+        test_voice_btn.clicked.connect(self.test_voice_requested.emit)
+
+        v_form.addRow("Language Style:", self.lang_mode_cb)
+        v_form.addRow("TTS Engine:", self.tts_engine_cb)
+        v_form.addRow("Offline English Voice:", self.en_voice_cb)
+        v_form.addRow("Offline Telugu Voice:", piper_row)
+        v_form.addRow("Speech Speed:", self.speed_spin)
+        v_form.addRow("Volume:", self.vol_slider)
+        v_form.addRow("", self.ptt_chk)
+        v_form.addRow("", self.wake_chk)
+        v_form.addRow("Wake Word:", self.wake_word_edit)
+        v_form.addRow("", test_voice_btn)
+        root.addWidget(v_grp)
+
+        # 3. Browser, Startup & Security
+        s_grp = QGroupBox("Browser, Security & Windows Startup")
+        s_form = QFormLayout(s_grp)
+        self.browser_cb = QComboBox()
+        self.browser_cb.addItem("Brave Browser (Preferred)", "brave")
+        self.browser_cb.addItem("Microsoft Edge", "edge")
+
+        self.auto_low_chk = QCheckBox("Auto-approve LOW risk actions (search, open apps, read files)")
+        self.confirm_med_chk = QCheckBox("Ask permission for MEDIUM risk actions (install deps, move files, close apps)")
+        self.confirm_high_chk = QCheckBox("Always require explicit approval for HIGH risk actions (delete, overwrite, forms)")
+        self.startup_chk = QCheckBox("Launch JARVIS automatically on Windows sign-in")
+
+        s_form.addRow("Default Browser:", self.browser_cb)
+        s_form.addRow("", self.auto_low_chk)
+        s_form.addRow("", self.confirm_med_chk)
+        s_form.addRow("", self.confirm_high_chk)
+        s_form.addRow("", self.startup_chk)
+        root.addWidget(s_grp)
+
+        save_btn = QPushButton("Save All Settings")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self.save_settings)
+        root.addWidget(save_btn)
+
+        # 4. Local Memory Manager
+        m_grp = QGroupBox("Local Memory Management (SQLite)")
+        m_lay = QVBoxLayout(m_grp)
+        search_row = QHBoxLayout()
+        self.mem_search_edit = QLineEdit()
+        self.mem_search_edit.setPlaceholderText("Search saved memories...")
+        mem_search_btn = QPushButton("Search")
+        mem_search_btn.clicked.connect(self.refresh_memories)
+        search_row.addWidget(self.mem_search_edit, stretch=1)
+        search_row.addWidget(mem_search_btn)
+        m_lay.addLayout(search_row)
+
+        self.mem_list = QListWidget()
+        self.mem_list.setMinimumHeight(140)
+        m_lay.addWidget(self.mem_list)
+
+        add_mem_row = QHBoxLayout()
+        self.new_mem_edit = QLineEdit()
+        self.new_mem_edit.setPlaceholderText("Add a new fact or preference to remember...")
+        add_mem_btn = QPushButton("Add Memory")
+        add_mem_btn.clicked.connect(self._add_memory)
+        del_mem_btn = QPushButton("Delete Selected")
+        del_mem_btn.setObjectName("DangerBtn")
+        del_mem_btn.clicked.connect(self._delete_memory)
+        add_mem_row.addWidget(self.new_mem_edit, stretch=1)
+        add_mem_row.addWidget(add_mem_btn)
+        add_mem_row.addWidget(del_mem_btn)
+        m_lay.addLayout(add_mem_row)
+        root.addWidget(m_grp)
+        root.addStretch(1)
+
+        self.load_settings()
+        self.refresh_memories()
+
+    def populate_installed_models(self, installed: list[str]) -> None:
+        defaults = ["qwen3:4b", "qwen2.5-coder:3b", "qwen2.5:3b"]
+        choices = list(dict.fromkeys([*installed, *defaults]))
+        for cb, key in (
+            (self.main_model_cb, "ai.main_model"),
+            (self.coding_model_cb, "ai.coding_model"),
+            (self.fallback_model_cb, "ai.fallback_model"),
+        ):
+            cur = self.settings.get(key, "")
+            cb.clear()
+            cb.addItems(choices)
+            cb.setCurrentText(cur)
+
+    def populate_windows_voices(self, voices: list[str]) -> None:
+        cur = self.settings.get("voice.english_voice", "")
+        self.en_voice_cb.clear()
+        self.en_voice_cb.addItems(voices or ["Microsoft Ravi - English (India)", "Microsoft David Desktop - English (United States)"])
+        if cur:
+            idx = self.en_voice_cb.findText(cur)
+            if idx >= 0:
+                self.en_voice_cb.setCurrentIndex(idx)
+
+    def load_settings(self) -> None:
+        self.main_model_cb.setCurrentText(self.settings.get("ai.main_model", "qwen3:4b"))
+        self.coding_model_cb.setCurrentText(self.settings.get("ai.coding_model", "qwen2.5-coder:3b"))
+        self.fallback_model_cb.setCurrentText(self.settings.get("ai.fallback_model", "qwen2.5:3b"))
+
+        self._select_data(self.lang_mode_cb, self.settings.get("voice.language_mode", "telugu_english_mix"))
+        self._select_data(self.tts_engine_cb, self.settings.get("voice.tts_engine", "auto"))
+        self._select_data(self.te_voice_cb, self.settings.get("voice.telugu_voice", "te_IN-maya-medium"))
+        self.speed_spin.setValue(float(self.settings.get("voice.speech_rate", 1.0)))
+        self.vol_slider.setValue(int(float(self.settings.get("voice.volume", 0.9)) * 100))
+        self.ptt_chk.setChecked(bool(self.settings.get("voice.push_to_talk", True)))
+        self.wake_chk.setChecked(bool(self.settings.get("voice.wake_word_enabled", False)))
+        self.wake_word_edit.setText(str(self.settings.get("voice.wake_word", "jarvis")))
+
+        self._select_data(self.browser_cb, self.settings.get("browser.preferred", "brave"))
+        self.auto_low_chk.setChecked(bool(self.settings.get("security.auto_approve_low_risk", True)))
+        self.confirm_med_chk.setChecked(bool(self.settings.get("security.confirm_medium_risk", True)))
+        self.confirm_high_chk.setChecked(bool(self.settings.get("security.confirm_high_risk", True)))
+        self.startup_chk.setChecked(bool(self.settings.get("app.auto_start_windows", False)))
+
+    @staticmethod
+    def _select_data(cb: QComboBox, value: str) -> None:
+        idx = cb.findData(value)
+        if idx >= 0:
+            cb.setCurrentIndex(idx)
+
+    def save_settings(self) -> None:
+        self.settings.set("ai.main_model", self.main_model_cb.currentText().strip(), persist=False)
+        self.settings.set("ai.coding_model", self.coding_model_cb.currentText().strip(), persist=False)
+        self.settings.set("ai.fallback_model", self.fallback_model_cb.currentText().strip(), persist=False)
+
+        self.settings.set("voice.language_mode", self.lang_mode_cb.currentData(), persist=False)
+        self.settings.set("voice.tts_engine", self.tts_engine_cb.currentData(), persist=False)
+        if self.en_voice_cb.currentText():
+            self.settings.set("voice.english_voice", self.en_voice_cb.currentText(), persist=False)
+        self.settings.set("voice.telugu_voice", self.te_voice_cb.currentData(), persist=False)
+        self.settings.set("voice.speech_rate", round(self.speed_spin.value(), 2), persist=False)
+        self.settings.set("voice.volume", round(self.vol_slider.value() / 100.0, 2), persist=False)
+        self.settings.set("voice.push_to_talk", self.ptt_chk.isChecked(), persist=False)
+        self.settings.set("voice.wake_word_enabled", self.wake_chk.isChecked(), persist=False)
+        self.settings.set("voice.wake_word", self.wake_word_edit.text().strip().lower() or "jarvis", persist=False)
+
+        self.settings.set("browser.preferred", self.browser_cb.currentData(), persist=False)
+        self.settings.set("security.auto_approve_low_risk", self.auto_low_chk.isChecked(), persist=False)
+        self.settings.set("security.confirm_medium_risk", self.confirm_med_chk.isChecked(), persist=False)
+        self.settings.set("security.confirm_high_risk", self.confirm_high_chk.isChecked(), persist=False)
+        self.settings.set("app.auto_start_windows", self.startup_chk.isChecked(), persist=False)
+        self.settings.save()
+
+        self._apply_windows_startup(self.startup_chk.isChecked())
+        self.settings_changed.emit()
+        QMessageBox.information(self, "JARVIS Settings", "Settings saved successfully.")
+
+    @staticmethod
+    def _apply_windows_startup(enable: bool) -> None:
+        run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        bat_path = (PROJECT_ROOT / "launch_jarvis.bat").resolve()
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
+                if enable:
+                    winreg.SetValueEx(key, "JARVIS_Assistant", 0, winreg.REG_SZ, f'"{bat_path}"')
+                else:
+                    try:
+                        winreg.DeleteValue(key, "JARVIS_Assistant")
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            pass
+
+    def _on_pull_clicked(self) -> None:
+        model_name = self.pull_target_cb.currentData()
+        rec = next((r for r in RECOMMENDED_MODELS if r.name == model_name), None)
+        size_note = f" (~{rec.approx_size_gb:.2f} GB)" if rec else ""
+        reply = QMessageBox.question(
+            self,
+            "Download Local AI Model",
+            f"Download '{model_name}'{size_note} via local Ollama?\n\nThis is 100% free and runs offline once downloaded.",
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.pull_model_requested.emit(model_name)
+
+    def set_pull_progress(self, status: str, pct: float) -> None:
+        self.pull_progress.setValue(max(0, min(100, int(pct))))
+        self.pull_status_lbl.setText(status)
+
+    def refresh_memories(self) -> None:
+        self.mem_list.clear()
+        items = self.memory.search_memories(query=self.mem_search_edit.text(), limit=50)
+        for m in items:
+            it = QListWidgetItem(f"#{m.id} [{m.category}] {m.content}")
+            it.setData(256, m.id)
+            self.mem_list.addItem(it)
+
+    def _add_memory(self) -> None:
+        txt = self.new_mem_edit.text().strip()
+        if not txt:
+            return
+        sensitive_ok = False
+        if self.memory.looks_sensitive(txt):
+            ans = QMessageBox.question(
+                self,
+                "Sensitive Memory Check",
+                "This note looks like it may contain sensitive information. Are you sure you want to store it locally?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            sensitive_ok = True
+        ok, _, msg = self.memory.add_memory(txt, category="user_note", sensitive_confirmed=sensitive_ok)
+        if ok:
+            self.new_mem_edit.clear()
+            self.refresh_memories()
+        else:
+            QMessageBox.warning(self, "Memory", msg)
+
+    def _delete_memory(self) -> None:
+        item = self.mem_list.currentItem()
+        if not item:
+            return
+        mid = int(item.data(256))
+        if self.memory.delete_memory(mid):
+            self.refresh_memories()

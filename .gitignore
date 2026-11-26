@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# JARVIS runtime data
+data/
+logs/
+projects/
+*.db
+*.sqlite3
+*.wav
+*.mp3
+*.onnx
+*.onnx.json
+
+# IDE
+.vscode/
+.idea/

@@ -1,0 +1,75 @@
+{
+  "app": {
+    "name": "JARVIS",
+    "version": "1.0.0",
+    "workspace_dir": "projects",
+    "data_dir": "data",
+    "logs_dir": "logs",
+    "theme": "dark_cyan",
+    "start_minimized": false,
+    "auto_start_windows": false
+  },
+  "ai": {
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "main_model": "qwen2.5-coder:3b",
+    "coding_model": "qwen2.5-coder:3b",
+    "fallback_model": "qwen3:4b",
+    "keep_alive": "3m",
+    "request_timeout_seconds": 120,
+    "temperature": 0.3,
+    "max_context_tokens": 3072,
+    "prefer_gpu": true
+  },
+  "voice": {
+    "enabled": true,
+    "tts_enabled": true,
+    "stt_model": "small",
+    "stt_device": "auto",
+    "stt_compute_type": "int8",
+    "tts_engine": "auto",
+    "english_voice": "Microsoft Ravi - English (India)",
+    "telugu_voice": "te_IN-maya-medium",
+    "edge_telugu_voice": "te-IN-MohanNeural",
+    "edge_english_voice": "en-IN-PrabhatNeural",
+    "speech_rate": 1.0,
+    "volume": 0.9,
+    "language_mode": "telugu_english_mix",
+    "push_to_talk": true,
+    "wake_word_enabled": false,
+    "wake_word": "jarvis",
+    "silence_threshold": 0.015,
+    "silence_duration_sec": 1.2
+  },
+  "browser": {
+    "preferred": "brave",
+    "brave_path": "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+    "edge_path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "headless": false,
+    "navigation_timeout_ms": 25000
+  },
+  "security": {
+    "auto_approve_low_risk": true,
+    "confirm_medium_risk": true,
+    "confirm_high_risk": true,
+    "allowed_search_roots": [
+      "USER_HOME\\Desktop",
+      "USER_HOME\\Documents",
+      "USER_HOME\\Downloads",
+      "USER_HOME\\Pictures",
+      "WORKSPACE"
+    ],
+    "blocked_paths": [
+      "C:\\Windows",
+      "C:\\Program Files",
+      "C:\\Program Files (x86)",
+      "C:\\ProgramData"
+    ],
+    "max_task_steps": 12,
+    "max_retries_per_step": 2
+  },
+  "reminders": {
+    "check_interval_sec": 15,
+    "voice_announcement": true,
+    "windows_toast": true
+  }
+}
