@@ -130,23 +130,33 @@ class OllamaClient:
         keep_alive: str = "3m",
         format_json: bool = False,
         think: bool | None = None,
+        num_gpu: int | None = None,
+        gpu_manager=None,
     ) -> str:
+        options: dict[str, Any] = {
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+            "repeat_penalty": 1.15,
+        }
+        if num_gpu is not None:
+            options["num_gpu"] = num_gpu
+
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
             "keep_alive": keep_alive,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": num_ctx,
-                "num_predict": num_predict,
-                "repeat_penalty": 1.15,
-            },
+            "options": options,
         }
         if format_json:
             payload["format"] = "json"
         if think is not None and "qwen3" in model.lower():
             payload["think"] = think
+
+        if gpu_manager is not None:
+            dev_label = "CPU" if num_gpu == 0 else "GPU"
+            gpu_manager.set_ai_task(f"LLM ({model})", dev_label)
 
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -156,6 +166,58 @@ class OllamaClient:
                     resp = client.post(f"{self.base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-                return (data.get("message", {}) or {}).get("content", "").strip()
+                content = (data.get("message", {}) or {}).get("content", "").strip()
+                if gpu_manager is not None:
+                    proc = self.get_running_processor(model)
+                    if num_gpu == 0:
+                        gpu_manager.report_gpu_success("ollama", "CPU (Forced)")
+                    elif "GPU" in proc:
+                        gpu_manager.report_gpu_success("ollama", f"GPU ({proc})")
+                    elif proc:
+                        gpu_manager.report_gpu_success("ollama", proc)
+                return content
         except httpx.HTTPError as exc:
+            # Automatic CPU fallback if GPU execution failed
+            if num_gpu != 0 and gpu_manager is not None and gpu_manager.should_use_gpu("llm"):
+                gpu_manager.report_fallback(
+                    "ollama",
+                    "Ollama GPU inference failed; using CPU fallback.",
+                    str(exc),
+                )
+                fallback_payload = json.loads(json.dumps(payload))
+                fallback_payload["options"]["num_gpu"] = 0
+                try:
+                    with httpx.Client(timeout=self.timeout) as client:
+                        resp2 = client.post(f"{self.base_url}/api/chat", json=fallback_payload)
+                        resp2.raise_for_status()
+                        data2 = resp2.json()
+                        return (data2.get("message", {}) or {}).get("content", "").strip()
+                except httpx.HTTPError as exc2:
+                    raise OllamaError(f"Ollama chat failed on both GPU and CPU fallback for '{model}': {exc2}") from exc2
             raise OllamaError(f"Ollama chat failed for '{model}': {exc}") from exc
+        finally:
+            if gpu_manager is not None:
+                gpu_manager.set_ai_task("Idle")
+
+    def get_running_processor(self, model_name: str = "") -> str:
+        """Query Ollama /api/ps for actual active processor ('100% GPU', '100% CPU', etc.)."""
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                resp = client.get(f"{self.base_url}/api/ps")
+                if resp.status_code != 200:
+                    return ""
+                for m in resp.json().get("models", []):
+                    name = m.get("name", "")
+                    if not model_name or model_name in name:
+                        vram = int(m.get("size_vram", 0) or 0)
+                        total = int(m.get("size", 0) or 0)
+                        if total > 0:
+                            gpu_pct = round(vram / total * 100)
+                            if gpu_pct >= 99:
+                                return "100% GPU"
+                            if gpu_pct == 0:
+                                return "100% CPU"
+                            return f"{gpu_pct}% GPU / {100 - gpu_pct}% CPU"
+        except Exception:
+            pass
+        return ""

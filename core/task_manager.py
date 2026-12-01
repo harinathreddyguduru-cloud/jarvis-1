@@ -11,10 +11,17 @@ from typing import Any, Callable
 
 
 class TaskStatus(str, Enum):
+    UNDERSTANDING = "Understanding request"
+    INSPECTING = "Inspecting system"
     PLANNING = "Planning"
+    READY = "Ready"
     RUNNING = "Running"
+    EXECUTING = "Executing"
+    WAITING_AUTHORIZATION = "Waiting for authorization"
     WAITING_CONFIRMATION = "Waiting for confirmation"
     WAITING_INPUT = "Waiting for user input"
+    VERIFYING = "Verifying"
+    RECOVERING = "Recovering"
     COMPLETED = "Completed"
     FAILED = "Failed"
     CANCELLED = "Cancelled"
@@ -23,6 +30,7 @@ class TaskStatus(str, Enum):
 class StepStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
+    RECOVERING = "recovering"
     DONE = "done"
     FAILED = "failed"
     SKIPPED = "skipped"
@@ -38,6 +46,7 @@ class TaskStep:
     result: str = ""
     error: str = ""
     verification: str = ""
+    recovery_note: str = ""
 
 
 @dataclass
@@ -48,6 +57,10 @@ class JarvisTask:
     steps: list[TaskStep] = field(default_factory=list)
     current_step_index: int = -1
     current_tool: str = ""
+    active_app: str = ""
+    active_session: str = ""
+    authorization_required: bool = False
+    authorization_note: str = ""
     error: str = ""
     final_response: str = ""
     spoken_response: str = ""
@@ -58,8 +71,15 @@ class JarvisTask:
     def cancel(self) -> None:
         self.cancel_event.set()
         if self.status in (
+            TaskStatus.UNDERSTANDING,
+            TaskStatus.INSPECTING,
             TaskStatus.PLANNING,
+            TaskStatus.READY,
             TaskStatus.RUNNING,
+            TaskStatus.EXECUTING,
+            TaskStatus.VERIFYING,
+            TaskStatus.RECOVERING,
+            TaskStatus.WAITING_AUTHORIZATION,
             TaskStatus.WAITING_CONFIRMATION,
             TaskStatus.WAITING_INPUT,
         ):

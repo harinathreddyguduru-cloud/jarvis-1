@@ -1,4 +1,4 @@
-"""Left-side JARVIS status dashboard with core ring, telemetry, and quick actions."""
+"""Left-side JARVIS status dashboard with core ring, live waveform, telemetry, and quick actions."""
 
 from __future__ import annotations
 
@@ -60,19 +60,77 @@ class CorePulseWidget(QWidget):
         painter.drawEllipse(cx - 10, cy - 10, 20, 20)
 
 
+class AudioWaveformWidget(QWidget):
+    """Real-time 16-bar microphone & voice activity waveform indicator."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(38)
+        self._bars: list[float] = [0.05] * 16
+        self._color = QColor("#22D3EE")
+        self._muted = False
+
+    def set_bars(self, bars: list[float]) -> None:
+        if not bars:
+            self._bars = [0.0] * 16
+        else:
+            padded = list(bars[:16])
+            while len(padded) < 16:
+                padded.append(0.0)
+            # Smooth exponential decay for pleasing visual motion
+            self._bars = [
+                max(float(new), prev * 0.55)
+                for new, prev in zip(padded, self._bars)
+            ]
+        self.update()
+
+    def set_accent_color(self, color: str, muted: bool = False) -> None:
+        self._color = QColor(color)
+        self._muted = muted
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width()
+        h = self.height()
+
+        painter.setBrush(QColor("#080D18"))
+        painter.setPen(QPen(QColor("#1E293B"), 1))
+        painter.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
+
+        n = len(self._bars)
+        pad_x = 8
+        usable_w = max(1, w - 2 * pad_x)
+        slot_w = usable_w / max(1, n)
+        bar_w = max(3, int(slot_w * 0.62))
+        mid_y = h / 2.0
+
+        bar_color = QColor("#475569") if self._muted else self._color
+        painter.setBrush(bar_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        for i, val in enumerate(self._bars):
+            amp = 0.06 if self._muted else max(0.08, min(1.0, float(val)))
+            bh = max(4.0, amp * (h - 10))
+            bx = int(pad_x + i * slot_w + (slot_w - bar_w) / 2)
+            by = int(mid_y - bh / 2)
+            painter.drawRoundedRect(bx, by, bar_w, int(bh), 2, 2)
+
+
 class DashboardPanel(QFrame):
-    """Displays live JARVIS identity, AI/Voice/Hardware telemetry, and quick tools."""
+    """Displays live JARVIS identity, Voice/AI/Hardware telemetry, waveform, and quick tools."""
 
     quick_command = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
-        self.setMinimumWidth(265)
-        self.setMaximumWidth(320)
+        self.setMinimumWidth(275)
+        self.setMaximumWidth(335)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setSpacing(9)
 
         # Header + Pulse
         top_row = QHBoxLayout()
@@ -92,22 +150,42 @@ class DashboardPanel(QFrame):
         top_row.addLayout(title_col)
         layout.addLayout(top_row)
 
-        # Status Group
-        status_grp = QGroupBox("Assistant Status")
+        # Voice & Assistant Status Group
+        status_grp = QGroupBox("Voice & Assistant Status")
         s_lay = QVBoxLayout(status_grp)
+        s_lay.setSpacing(5)
         self.ai_status_lbl = QLabel("AI: Checking...")
         self.model_lbl = QLabel("Model: --")
         self.model_lbl.setObjectName("MutedLabel")
-        self.listen_lbl = QLabel("Voice: Idle")
+        self.ai_task_lbl = QLabel("AI Task: Idle")
+        self.ai_device_lbl = QLabel("AI Device: --")
+        self.ai_device_lbl.setWordWrap(True)
+        self.listen_lbl = QLabel("Voice: Sleeping — waiting for wake word")
+        self.listen_lbl.setWordWrap(True)
+        self.listen_lbl.setStyleSheet("color: #22D3EE; font-weight: 600;")
+        self.mic_status_lbl = QLabel("Mic: Standby (Wake Word)")
+        self.mic_status_lbl.setObjectName("MutedLabel")
+        self.heard_lbl = QLabel("Heard: --")
+        self.heard_lbl.setWordWrap(True)
+        self.heard_lbl.setStyleSheet("color: #CBD5E1; font-size: 8.5pt;")
         self.task_lbl = QLabel("Task: Ready")
+
+        self.waveform = AudioWaveformWidget()
         self.mic_bar = QProgressBar()
         self.mic_bar.setRange(0, 100)
         self.mic_bar.setValue(0)
+        self.mic_bar.setFixedHeight(14)
         self.mic_bar.setFormat("Mic Level: %p%")
+
         s_lay.addWidget(self.ai_status_lbl)
         s_lay.addWidget(self.model_lbl)
+        s_lay.addWidget(self.ai_task_lbl)
+        s_lay.addWidget(self.ai_device_lbl)
         s_lay.addWidget(self.listen_lbl)
+        s_lay.addWidget(self.mic_status_lbl)
+        s_lay.addWidget(self.heard_lbl)
         s_lay.addWidget(self.task_lbl)
+        s_lay.addWidget(self.waveform)
         s_lay.addWidget(self.mic_bar)
         layout.addWidget(status_grp)
 
@@ -118,10 +196,12 @@ class DashboardPanel(QFrame):
         self.ram_lbl = QLabel("RAM: -- / -- GB")
         self.gpu_lbl = QLabel("GPU: --")
         self.gpu_lbl.setWordWrap(True)
+        self.gpu_status_lbl = QLabel("GPU Status: Checking...")
         self.disk_lbl = QLabel("Disk C: -- GB free")
         h_lay.addWidget(self.cpu_lbl)
         h_lay.addWidget(self.ram_lbl)
         h_lay.addWidget(self.gpu_lbl)
+        h_lay.addWidget(self.gpu_status_lbl)
         h_lay.addWidget(self.disk_lbl)
         layout.addWidget(hw_grp)
 
@@ -165,7 +245,19 @@ class DashboardPanel(QFrame):
 
     def set_listening_status(self, text: str, active: bool = False, color: str = "#22D3EE") -> None:
         self.listen_lbl.setText(f"Voice: {text}")
+        self.listen_lbl.setStyleSheet(f"color: {color}; font-weight: 600;")
         self.core_ring.set_state(active, color)
+        self.waveform.set_accent_color(color, muted=("Muted" in text))
+
+    def set_mic_status(self, status_text: str) -> None:
+        self.mic_status_lbl.setText(status_text)
+
+    def set_recognized_text(self, text: str) -> None:
+        short = text if len(text) <= 90 else text[:87] + "..."
+        self.heard_lbl.setText(f'Heard: "{short}"' if short else "Heard: --")
+
+    def set_waveform_bars(self, bars: list[float]) -> None:
+        self.waveform.set_bars(bars)
 
     def set_task_status(self, text: str) -> None:
         self.task_lbl.setText(f"Task: {text}")
@@ -177,6 +269,21 @@ class DashboardPanel(QFrame):
         self.cpu_lbl.setText(f"CPU: {snap.cpu_percent:.0f}%")
         self.ram_lbl.setText(f"RAM: {snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} GB ({snap.ram_percent:.0f}%)")
         self.gpu_lbl.setText(
-            f"GPU: {snap.gpu_name}\nVRAM: {snap.gpu_vram_used_mb}/{snap.gpu_vram_total_mb} MB ({snap.gpu_util_percent}%)"
+            f"GPU: {snap.gpu_name}\nVRAM: {snap.gpu_vram_used_mb}/{snap.gpu_vram_total_mb} MB | Util: {snap.gpu_util_percent}%"
         )
+        self.ai_task_lbl.setText(f"AI Task: {snap.current_ai_task}")
+        self.ai_device_lbl.setText(
+            f"AI Device: {snap.active_device} (LLM: {snap.ollama_device} | STT: {snap.stt_device})"
+        )
+        self.gpu_status_lbl.setText(f"GPU Status: {snap.gpu_status}")
+        color_map = {
+            "Available": "#34D399",
+            "Busy": "#22D3EE",
+            "Fallback": "#FBBF24",
+            "Error": "#F87171",
+            "Unavailable": "#94A3B8",
+            "CPU Mode": "#94A3B8",
+        }
+        col = color_map.get(snap.gpu_status, "#E2E8F0")
+        self.gpu_status_lbl.setStyleSheet(f"color: {col}; font-weight: 600;")
         self.disk_lbl.setText(f"Disk C: {snap.disk_free_gb:.1f} GB free")

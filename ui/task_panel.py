@@ -1,4 +1,4 @@
-"""Task execution tracker and Reminders panel."""
+"""Task execution tracker, live pipeline statuses, execution history, and Reminders panel."""
 
 from __future__ import annotations
 
@@ -17,11 +17,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.task_manager import JarvisTask, StepStatus
+from core.task_manager import JarvisTask, StepStatus, TaskStatus
+
+STATUS_BADGE_STYLES: dict[str, str] = {
+    TaskStatus.UNDERSTANDING.value: "color: #38BDF8; font-weight: 700;",
+    TaskStatus.INSPECTING.value: "color: #38BDF8; font-weight: 700;",
+    TaskStatus.PLANNING.value: "color: #A78BFA; font-weight: 700;",
+    TaskStatus.READY.value: "color: #22D3EE; font-weight: 700;",
+    TaskStatus.RUNNING.value: "color: #22D3EE; font-weight: 700;",
+    TaskStatus.EXECUTING.value: "color: #22D3EE; font-weight: 700;",
+    TaskStatus.WAITING_AUTHORIZATION.value: "color: #FBBF24; font-weight: 700;",
+    TaskStatus.WAITING_CONFIRMATION.value: "color: #FBBF24; font-weight: 700;",
+    TaskStatus.VERIFYING.value: "color: #34D399; font-weight: 700;",
+    TaskStatus.RECOVERING.value: "color: #F59E0B; font-weight: 700;",
+    TaskStatus.COMPLETED.value: "color: #34D399; font-weight: 700;",
+    TaskStatus.FAILED.value: "color: #F87171; font-weight: 700;",
+    TaskStatus.CANCELLED.value: "color: #94A3B8; font-weight: 700;",
+}
 
 
 class TaskPanel(QFrame):
-    """Displays live multi-step task progress, emergency STOP button, and local reminders."""
+    """Displays live autonomous execution state, verification, authorization, history, STOP button, and reminders."""
 
     stop_task_clicked = Signal()
     add_reminder_requested = Signal(str, str)
@@ -31,39 +47,57 @@ class TaskPanel(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
+        self._history_ids: set[str] = set()
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         # Active Task section
-        t_grp = QGroupBox("Current Task Execution")
+        t_grp = QGroupBox("Autonomous Task Execution")
         t_lay = QVBoxLayout(t_grp)
+        t_lay.setSpacing(5)
 
         top_row = QHBoxLayout()
-        self.status_lbl = QLabel("Status: Idle")
+        self.status_lbl = QLabel("Status: Ready")
         self.status_lbl.setObjectName("BadgeCyan")
         self.stop_btn = QPushButton("STOP TASK")
         self.stop_btn.setObjectName("DangerBtn")
         self.stop_btn.clicked.connect(self.stop_task_clicked.emit)
-        top_row.addWidget(self.status_lbl)
-        top_row.addStretch(1)
+        top_row.addWidget(self.status_lbl, stretch=1)
         top_row.addWidget(self.stop_btn)
         t_lay.addLayout(top_row)
 
-        self.request_lbl = QLabel("No active task.")
+        self.request_lbl = QLabel("Goal: No active task.")
         self.request_lbl.setWordWrap(True)
-        self.tool_lbl = QLabel("Tool: --")
+        self.session_lbl = QLabel("Session: Idle")
+        self.session_lbl.setStyleSheet("color: #38BDF8; font-size: 8.5pt; font-weight: 600;")
+        self.step_lbl = QLabel("Step: --")
+        self.step_lbl.setWordWrap(True)
+        self.tool_lbl = QLabel("Tool: -- | Auth: Auto")
         self.tool_lbl.setObjectName("MutedLabel")
+        self.verify_lbl = QLabel("Verification: --")
+        self.verify_lbl.setWordWrap(True)
+        self.verify_lbl.setObjectName("MutedLabel")
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.steps_list = QListWidget()
-        self.steps_list.setMinimumHeight(170)
+        self.steps_list.setMinimumHeight(130)
 
         t_lay.addWidget(self.request_lbl)
+        t_lay.addWidget(self.session_lbl)
+        t_lay.addWidget(self.step_lbl)
         t_lay.addWidget(self.tool_lbl)
+        t_lay.addWidget(self.verify_lbl)
         t_lay.addWidget(self.progress)
         t_lay.addWidget(self.steps_list)
-        layout.addWidget(t_grp)
+
+        hist_lbl = QLabel("Recent Execution History")
+        hist_lbl.setObjectName("MutedLabel")
+        self.history_list = QListWidget()
+        self.history_list.setMaximumHeight(92)
+        t_lay.addWidget(hist_lbl)
+        t_lay.addWidget(self.history_list)
+        layout.addWidget(t_grp, stretch=2)
 
         # Reminders section
         r_grp = QGroupBox("Reminders")
@@ -121,28 +155,53 @@ class TaskPanel(QFrame):
 
     def update_task(self, task: JarvisTask) -> None:
         self.status_lbl.setText(f"Status: {task.status.value}")
-        self.request_lbl.setText(f"Request: {task.user_request}")
-        self.tool_lbl.setText(f"Tool: {task.current_tool or '--'}")
+        style = STATUS_BADGE_STYLES.get(task.status.value, "color: #22D3EE; font-weight: 700;")
+        self.status_lbl.setStyleSheet(style)
+        self.request_lbl.setText(f"Goal: {task.user_request}")
+        app_txt = task.active_app or "Desktop"
+        sess_txt = task.active_session or "Ready"
+        self.session_lbl.setText(f"App: {app_txt} | Session: {sess_txt}")
+
+        auth_txt = task.authorization_note or ("Requires Confirmation" if task.authorization_required else "Auto-Authorized")
+        self.tool_lbl.setText(f"Tool: {task.current_tool or '--'} | Auth: {auth_txt}")
+
+        if 0 <= task.current_step_index < len(task.steps):
+            cur = task.steps[task.current_step_index]
+            self.step_lbl.setText(f"Step {task.current_step_index + 1}/{len(task.steps)}: {cur.title}")
+            self.verify_lbl.setText(f"Verification: {cur.verification or cur.error or 'Pending...'}")
+        else:
+            self.step_lbl.setText(f"Step: {task.status.value}")
+            ver = next((s.verification for s in reversed(task.steps) if s.verification), "")
+            self.verify_lbl.setText(f"Verification: {ver or task.error or '--'}")
+
         self.steps_list.clear()
-
         if not task.steps:
-            self.progress.setValue(100 if task.status.value == "Completed" else 0)
-            return
+            self.progress.setValue(100 if task.status == TaskStatus.COMPLETED else 0)
+        else:
+            done_count = sum(1 for s in task.steps if s.status in (StepStatus.DONE, StepStatus.FAILED, StepStatus.SKIPPED))
+            self.progress.setValue(int((done_count / len(task.steps)) * 100))
 
-        done_count = sum(1 for s in task.steps if s.status in (StepStatus.DONE, StepStatus.FAILED, StepStatus.SKIPPED))
-        self.progress.setValue(int((done_count / len(task.steps)) * 100))
+            icons = {
+                StepStatus.PENDING: "[ ]",
+                StepStatus.RUNNING: "[>]",
+                StepStatus.RECOVERING: "[REC]",
+                StepStatus.DONE: "[OK]",
+                StepStatus.FAILED: "[ERR]",
+                StepStatus.SKIPPED: "[SKIP]",
+            }
+            for step in task.steps:
+                icon = icons.get(step.status, "[ ]")
+                rec = f" [{step.recovery_note}]" if step.recovery_note else ""
+                ver = f" — {step.verification}" if step.verification else ""
+                self.steps_list.addItem(f"{icon} {step.index + 1}. {step.title} ({step.tool}){rec}{ver}")
 
-        icons = {
-            StepStatus.PENDING: "[ ]",
-            StepStatus.RUNNING: "[>]",
-            StepStatus.DONE: "[OK]",
-            StepStatus.FAILED: "[ERR]",
-            StepStatus.SKIPPED: "[SKIP]",
-        }
-        for step in task.steps:
-            icon = icons.get(step.status, "[ ]")
-            ver = f" — {step.verification}" if step.verification else ""
-            self.steps_list.addItem(f"{icon} {step.index + 1}. {step.title} ({step.tool}){ver}")
+        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED) and task.task_id not in self._history_ids:
+            self._history_ids.add(task.task_id)
+            tag = "[OK]" if task.status == TaskStatus.COMPLETED else ("[ERR]" if task.status == TaskStatus.FAILED else "[STOP]")
+            req_short = task.user_request[:42] + ("..." if len(task.user_request) > 42 else "")
+            self.history_list.insertItem(0, f"{tag} {req_short} ({task.status.value})")
+            while self.history_list.count() > 25:
+                self.history_list.takeItem(self.history_list.count() - 1)
 
     def refresh_reminders(self, reminders: list) -> None:
         self.rem_list.clear()

@@ -7,6 +7,7 @@ import logging
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -29,16 +30,24 @@ PIPER_TELUGU_CATALOG = {
 
 
 class SpeechSynthesizer:
-    """Multi-backend TTS supporting offline Piper Telugu, offline Windows Indian English, and optional free Edge-TTS."""
+    """
+    Multi-backend TTS supporting offline Piper Telugu, offline Windows Indian English,
+    and free Edge-TTS, with fast interruptible chunk playback & acoustic echo telemetry.
+    """
 
-    def __init__(self, settings: SettingsManager) -> None:
+    def __init__(self, settings: SettingsManager, gpu_manager=None) -> None:
         self.settings = settings
+        self.gpu_manager = gpu_manager
         self._lock = threading.Lock()
         self._speaking = False
         self._cancel_flag = threading.Event()
-        self._piper_cache: dict[str, Any] = {}
         self._voices_dir = self.settings.get_data_dir() / "voices"
         self._voices_dir.mkdir(parents=True, exist_ok=True)
+
+        # Real-time playback echo telemetry for safe barge-in / anti-self-triggering
+        self.current_output_rms: float = 0.0
+        self.last_spoken_end_ts: float = 0.0
+        self.last_spoken_text: str = ""
 
     @property
     def is_speaking(self) -> bool:
@@ -46,10 +55,44 @@ class SpeechSynthesizer:
 
     def stop_speaking(self) -> None:
         self._cancel_flag.set()
+        self.current_output_rms = 0.0
         try:
             sd.stop()
         except Exception:
             pass
+
+    def _play_pcm_cancellable(self, pcm: np.ndarray, sample_rate: int) -> bool:
+        """Play float32 mono PCM in ~30ms chunks so barge-in stops audio cleanly in <35ms."""
+        if pcm.size == 0 or self._cancel_flag.is_set():
+            return False
+
+        audio = np.clip(pcm.astype(np.float32, copy=False).reshape(-1, 1), -1.0, 1.0)
+        chunk_frames = max(512, int(sample_rate * 0.032))
+        idx = 0
+        completed = True
+        try:
+            with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
+                while idx < len(audio):
+                    if self._cancel_flag.is_set():
+                        completed = False
+                        break
+                    end = min(len(audio), idx + chunk_frames)
+                    blk = audio[idx:end]
+                    self.current_output_rms = float(np.sqrt(np.mean(np.square(blk))))
+                    stream.write(blk)
+                    idx = end
+        except Exception as exc:
+            logger.debug("Chunked OutputStream fallback (%s); trying sd.play.", exc)
+            try:
+                if not self._cancel_flag.is_set():
+                    self.current_output_rms = float(np.sqrt(np.mean(np.square(audio))))
+                    sd.play(audio.reshape(-1), samplerate=sample_rate)
+                    sd.wait()
+            except Exception:
+                completed = False
+        finally:
+            self.current_output_rms = 0.0
+        return completed and not self._cancel_flag.is_set()
 
     @staticmethod
     def list_windows_voices() -> list[str]:
@@ -127,8 +170,8 @@ class SpeechSynthesizer:
         if not rel:
             return None
         try:
-            from huggingface_hub import hf_hub_download
             import shutil
+            from huggingface_hub import hf_hub_download
 
             for suffix in ("", ".json"):
                 cached = Path(
@@ -152,7 +195,6 @@ class SpeechSynthesizer:
         safe_text = text.replace("'", "''")
         safe_voice = voice_name.replace("'", "''").split(" - ")[0].strip()
 
-        # First try WinRT OneCore voices (supports Indian English Microsoft Ravi / Heera offline!)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             wav_path = Path(tmp.name)
 
@@ -187,18 +229,13 @@ class SpeechSynthesizer:
                     sr = wf.getframerate()
                     pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
                 wav_path.unlink(missing_ok=True)
-                if not self._cancel_flag.is_set() and pcm.size > 0:
-                    sd.play(pcm, samplerate=sr)
-                    sd.wait()
-                    return True
-            else:
-                logger.warning("WinRT TTS rc=%s err=%s", proc.returncode, proc.stderr[:200])
+                return self._play_pcm_cancellable(pcm, sr)
         except Exception as exc:
             logger.debug("WinRT TTS fallback to System.Speech: %s", exc)
         finally:
             wav_path.unlink(missing_ok=True)
 
-        # Fallback to classic Desktop SAPI System.Speech
+        # Classic Desktop SAPI fallback
         sapi_rate = max(-10, min(10, int(round((rate - 1.0) * 6))))
         sapi_vol = max(0, min(100, int(round(volume * 100))))
         ps = (
@@ -209,6 +246,7 @@ class SpeechSynthesizer:
             f"$s.Speak('{safe_text}')"
         )
         try:
+            self.current_output_rms = 0.08 * volume
             proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", ps],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -217,11 +255,13 @@ class SpeechSynthesizer:
                 if self._cancel_flag.is_set():
                     proc.terminate()
                     return False
-                threading.Event().wait(0.05)
+                threading.Event().wait(0.03)
             return proc.returncode == 0
         except Exception as exc:
             logger.warning("Windows SAPI TTS error: %s", exc)
             return False
+        finally:
+            self.current_output_rms = 0.0
 
     def _speak_piper_offline(self, text: str, voice_name: str, rate: float, volume: float) -> bool:
         onnx_path = self.get_piper_voice_path(voice_name)
@@ -255,11 +295,7 @@ class SpeechSynthesizer:
             with wave.open(str(wav_path), "rb") as wf:
                 sr = wf.getframerate()
                 pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-            if pcm.size == 0 or self._cancel_flag.is_set():
-                return False
-            sd.play(pcm * volume, samplerate=sr)
-            sd.wait()
-            return True
+            return self._play_pcm_cancellable(pcm * volume, sr)
         except Exception as exc:
             logger.warning("Piper offline TTS error: %s", exc)
             return False
@@ -287,7 +323,6 @@ class SpeechSynthesizer:
                 tmp_path.unlink(missing_ok=True)
                 return False
 
-            # Decode mp3 via PyAV (already installed with faster-whisper!) and play via sounddevice
             import av
 
             container = av.open(str(tmp_path))
@@ -307,9 +342,7 @@ class SpeechSynthesizer:
             tmp_path.unlink(missing_ok=True)
 
             if pcm_chunks and not self._cancel_flag.is_set():
-                sd.play(np.concatenate(pcm_chunks), samplerate=sr)
-                sd.wait()
-                return True
+                return self._play_pcm_cancellable(np.concatenate(pcm_chunks), sr)
         except Exception as exc:
             logger.debug("Edge-TTS unavailable or failed (%s); falling back offline.", exc)
         return False
@@ -324,6 +357,9 @@ class SpeechSynthesizer:
         with self._lock:
             self._cancel_flag.clear()
             self._speaking = True
+            self.last_spoken_text = text.strip()
+            if self.gpu_manager is not None:
+                self.gpu_manager.set_ai_task("TTS (Speech)", "CPU")
             try:
                 engine = self.settings.get("voice.tts_engine", "auto")
                 rate = float(self.settings.get("voice.speech_rate", 1.0))
@@ -336,30 +372,29 @@ class SpeechSynthesizer:
                 segments = split_by_script(text)
                 has_telugu = any(lang == "te" for lang, _ in segments)
 
-                # If edge_tts is requested or auto with Telugu mix & online, Edge Neural Telugu handles mixed Te+En seamlessly
                 if engine in ("edge_tts", "auto") and has_telugu:
                     if self._speak_edge_tts(text, edge_te, rate, volume):
                         return
-                    if engine == "edge_tts":
-                        # Explicit edge_tts failed, fall through to offline
-                        pass
 
                 if engine == "edge_tts" and not has_telugu:
                     if self._speak_edge_tts(text, edge_en, rate, volume):
                         return
 
-                # Offline path: script-aware routing between Piper Telugu & Windows Indian English
                 for lang, chunk in segments:
                     if self._cancel_flag.is_set():
                         break
                     if lang == "te":
                         ok = self._speak_piper_offline(chunk, te_voice, rate, volume)
                         if not ok:
-                            logger.info("Piper Telugu voice '%s' not downloaded locally; skipping Telugu-script chunk offline.", te_voice)
+                            logger.info("Piper Telugu voice '%s' missing; skipping offline Telugu chunk.", te_voice)
                     else:
                         self._speak_windows_sapi(chunk, en_voice, rate, volume)
             finally:
+                self.current_output_rms = 0.0
+                self.last_spoken_end_ts = time.monotonic()
                 self._speaking = False
+                if self.gpu_manager is not None:
+                    self.gpu_manager.set_ai_task("Idle")
 
     def synthesize_to_wav(self, text: str, out_path: Path, voice_name: str = "te_IN-maya-medium") -> bool:
         """Synthesize offline Piper audio directly to a WAV file for testing."""

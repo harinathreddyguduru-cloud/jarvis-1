@@ -105,9 +105,13 @@ class AutonomousCodingAgent:
         requirements: str,
         language: str = "python",
         progress_cb: Callable[[str], None] | None = None,
+        target_dir: str | Path | None = None,
     ) -> CodingResult:
         slug = _sanitize_project_name(project_name)
-        project_dir = (self.settings.get_workspace_dir() / slug).resolve()
+        if target_dir:
+            project_dir = Path(target_dir).expanduser().resolve()
+        else:
+            project_dir = (self.settings.get_workspace_dir() / slug).resolve()
 
         if project_dir.exists() and any(project_dir.iterdir()):
             decision = self.permissions.check_and_confirm(
@@ -154,6 +158,7 @@ class AutonomousCodingAgent:
                 num_predict=2048,
                 format_json=True,
                 think=False,
+                **self.model_manager.chat_kwargs(),
             )
             spec = _extract_json(raw)
         except (OllamaError, json.JSONDecodeError, ValueError) as exc:
@@ -268,6 +273,7 @@ class AutonomousCodingAgent:
                     num_predict=2048,
                     format_json=True,
                     think=False,
+                    **self.model_manager.chat_kwargs(),
                 )
                 fix_spec = _extract_json(fix_raw)
                 for rel_path, content in (fix_spec.get("files") or {}).items():

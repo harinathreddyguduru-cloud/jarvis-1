@@ -23,6 +23,7 @@ class ChatPanel(QFrame):
     ptt_pressed = Signal()
     ptt_released = Signal()
     listen_once_clicked = Signal()
+    hands_free_toggled = Signal(bool)
     mute_toggled = Signal(bool)
     tts_toggled = Signal(bool)
     stop_speaking_clicked = Signal()
@@ -41,6 +42,11 @@ class ChatPanel(QFrame):
         bar.addWidget(hdr)
         bar.addStretch(1)
 
+        self.hands_free_btn = QPushButton("Hands-Free: ON")
+        self.hands_free_btn.setCheckable(True)
+        self.hands_free_btn.setChecked(True)
+        self.hands_free_btn.toggled.connect(self._on_hands_free_toggled)
+
         self.mute_btn = QPushButton("Mic: ON")
         self.mute_btn.setCheckable(True)
         self.mute_btn.toggled.connect(self._on_mute_toggled)
@@ -56,11 +62,20 @@ class ChatPanel(QFrame):
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.clicked.connect(self.clear_clicked.emit)
 
+        bar.addWidget(self.hands_free_btn)
         bar.addWidget(self.mute_btn)
         bar.addWidget(self.tts_btn)
         bar.addWidget(self.stop_voice_btn)
         bar.addWidget(self.clear_btn)
         layout.addLayout(bar)
+
+        # Live Voice Banner
+        self.voice_banner = QLabel('Hands-Free Ready — Say "Hey JARVIS" or "JARVIS"')
+        self.voice_banner.setStyleSheet(
+            "background-color: #0D1829; border: 1px solid #1E293B; border-radius: 6px; "
+            "padding: 5px 10px; color: #94A3B8; font-size: 9pt; font-weight: 600;"
+        )
+        layout.addWidget(self.voice_banner)
 
         # Chat history browser
         self.history_view = QTextBrowser()
@@ -100,6 +115,17 @@ class ChatPanel(QFrame):
         if text:
             self.input_box.clear()
             self.send_message.emit(text)
+
+    def _on_hands_free_toggled(self, checked: bool) -> None:
+        self.hands_free_btn.setText("Hands-Free: ON" if checked else "Hands-Free: OFF")
+        self.hands_free_toggled.emit(checked)
+
+    def set_voice_banner(self, status_text: str, color: str = "#94A3B8") -> None:
+        self.voice_banner.setText(status_text)
+        self.voice_banner.setStyleSheet(
+            f"background-color: #0D1829; border: 1px solid #1E293B; border-radius: 6px; "
+            f"padding: 5px 10px; color: {color}; font-size: 9pt; font-weight: 600;"
+        )
 
     def _on_mute_toggled(self, checked: bool) -> None:
         self.mute_btn.setText("Mic: MUTED" if checked else "Mic: ON")

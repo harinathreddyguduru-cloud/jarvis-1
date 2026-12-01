@@ -38,6 +38,7 @@ class SettingsPanel(QScrollArea):
     pull_model_requested = Signal(str)
     download_piper_requested = Signal(str)
     test_voice_requested = Signal()
+    retry_gpu_requested = Signal()
 
     def __init__(
         self,
@@ -65,6 +66,22 @@ class SettingsPanel(QScrollArea):
         self.fallback_model_cb = QComboBox()
         self.fallback_model_cb.setEditable(True)
 
+        self.compute_device_cb = QComboBox()
+        self.compute_device_cb.addItem("Auto (Prefer RTX GPU, CPU fallback)", "auto")
+        self.compute_device_cb.addItem("GPU Preferred (with CPU fallback)", "gpu")
+        self.compute_device_cb.addItem("CPU Only", "cpu")
+
+        self.stt_device_cb = QComboBox()
+        self.stt_device_cb.addItem("Auto (CUDA GPU if ready, else CPU)", "auto")
+        self.stt_device_cb.addItem("CUDA GPU", "cuda")
+        self.stt_device_cb.addItem("CPU Only", "cpu")
+
+        dev_row = QHBoxLayout()
+        dev_row.addWidget(self.compute_device_cb, stretch=1)
+        self.retry_gpu_btn = QPushButton("Retry GPU")
+        self.retry_gpu_btn.clicked.connect(self.retry_gpu_requested.emit)
+        dev_row.addWidget(self.retry_gpu_btn)
+
         self.pull_target_cb = QComboBox()
         for rec in RECOMMENDED_MODELS:
             self.pull_target_cb.addItem(f"{rec.name} (~{rec.approx_size_gb:.2f} GB) - {rec.role}", rec.name)
@@ -87,6 +104,8 @@ class SettingsPanel(QScrollArea):
         ai_form.addRow("Main Model:", self.main_model_cb)
         ai_form.addRow("Coding Model:", self.coding_model_cb)
         ai_form.addRow("Fallback Model:", self.fallback_model_cb)
+        ai_form.addRow("AI Acceleration:", dev_row)
+        ai_form.addRow("STT Device:", self.stt_device_cb)
         ai_form.addRow("Install Model:", pull_row)
         ai_form.addRow("Download Status:", self.pull_progress)
         ai_form.addRow("", self.pull_status_lbl)
@@ -127,9 +146,28 @@ class SettingsPanel(QScrollArea):
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
 
-        self.ptt_chk = QCheckBox("Push-to-Talk mode (Hold button to speak)")
-        self.wake_chk = QCheckBox("Enable passive Wake Word ('Jarvis')")
+        self.ptt_chk = QCheckBox("Push-to-Talk button active (Hold button to speak)")
+        self.wake_chk = QCheckBox("Enable Hands-Free Wake Word ('Hey JARVIS' / 'JARVIS')")
+        self.bare_wake_chk = QCheckBox("Also wake on bare 'JARVIS' (isolated short utterance)")
+        self.continuous_chk = QCheckBox("Continuous conversation follow-up listening after answers")
+        self.chimes_chk = QCheckBox("Play subtle wake / sleep sound chimes")
         self.wake_word_edit = QLineEdit()
+
+        self.followup_spin = QDoubleSpinBox()
+        self.followup_spin.setRange(2.0, 20.0)
+        self.followup_spin.setSingleStep(1.0)
+        self.followup_spin.setSuffix(" s")
+
+        self.silence_spin = QDoubleSpinBox()
+        self.silence_spin.setRange(0.6, 3.0)
+        self.silence_spin.setSingleStep(0.1)
+        self.silence_spin.setSuffix(" s")
+
+        self.barge_in_cb = QComboBox()
+        self.barge_in_cb.addItem("Balanced (Recommended)", "balanced")
+        self.barge_in_cb.addItem("High (Easy interrupt while JARVIS speaks)", "high")
+        self.barge_in_cb.addItem("Low (Strict anti-echo protection)", "low")
+        self.barge_in_cb.addItem("Off (No voice barge-in)", "off")
 
         test_voice_btn = QPushButton("Test Andhra Telugu + English Voice")
         test_voice_btn.clicked.connect(self.test_voice_requested.emit)
@@ -142,7 +180,13 @@ class SettingsPanel(QScrollArea):
         v_form.addRow("Volume:", self.vol_slider)
         v_form.addRow("", self.ptt_chk)
         v_form.addRow("", self.wake_chk)
+        v_form.addRow("", self.bare_wake_chk)
+        v_form.addRow("", self.continuous_chk)
+        v_form.addRow("", self.chimes_chk)
         v_form.addRow("Wake Word:", self.wake_word_edit)
+        v_form.addRow("Follow-Up Window:", self.followup_spin)
+        v_form.addRow("VAD Pause Hangover:", self.silence_spin)
+        v_form.addRow("Interruption Sensitivity:", self.barge_in_cb)
         v_form.addRow("", test_voice_btn)
         root.addWidget(v_grp)
 
@@ -237,6 +281,8 @@ class SettingsPanel(QScrollArea):
         self.main_model_cb.setCurrentText(self.settings.get("ai.main_model", "qwen3:4b"))
         self.coding_model_cb.setCurrentText(self.settings.get("ai.coding_model", "qwen2.5-coder:3b"))
         self.fallback_model_cb.setCurrentText(self.settings.get("ai.fallback_model", "qwen2.5:3b"))
+        self._select_data(self.compute_device_cb, self.settings.get("ai.compute_device", "auto"))
+        self._select_data(self.stt_device_cb, self.settings.get("voice.stt_device", "auto"))
 
         self._select_data(self.lang_mode_cb, self.settings.get("voice.language_mode", "telugu_english_mix"))
         self._select_data(self.tts_engine_cb, self.settings.get("voice.tts_engine", "auto"))
@@ -244,8 +290,14 @@ class SettingsPanel(QScrollArea):
         self.speed_spin.setValue(float(self.settings.get("voice.speech_rate", 1.0)))
         self.vol_slider.setValue(int(float(self.settings.get("voice.volume", 0.9)) * 100))
         self.ptt_chk.setChecked(bool(self.settings.get("voice.push_to_talk", True)))
-        self.wake_chk.setChecked(bool(self.settings.get("voice.wake_word_enabled", False)))
+        self.wake_chk.setChecked(bool(self.settings.get("voice.wake_word_enabled", True)))
+        self.bare_wake_chk.setChecked(bool(self.settings.get("voice.bare_wake_enabled", True)))
+        self.continuous_chk.setChecked(bool(self.settings.get("voice.continuous_listening", True)))
+        self.chimes_chk.setChecked(bool(self.settings.get("voice.chimes_enabled", True)))
         self.wake_word_edit.setText(str(self.settings.get("voice.wake_word", "jarvis")))
+        self.followup_spin.setValue(float(self.settings.get("voice.follow_up_timeout_sec", 8.0)))
+        self.silence_spin.setValue(float(self.settings.get("voice.silence_duration_sec", 1.25)))
+        self._select_data(self.barge_in_cb, str(self.settings.get("voice.barge_in_sensitivity", "balanced")))
 
         self._select_data(self.browser_cb, self.settings.get("browser.preferred", "brave"))
         self._select_data(self.default_loc_cb, self.settings.get("app.default_creation_location", "desktop"))
@@ -264,6 +316,8 @@ class SettingsPanel(QScrollArea):
         self.settings.set("ai.main_model", self.main_model_cb.currentText().strip(), persist=False)
         self.settings.set("ai.coding_model", self.coding_model_cb.currentText().strip(), persist=False)
         self.settings.set("ai.fallback_model", self.fallback_model_cb.currentText().strip(), persist=False)
+        self.settings.set("ai.compute_device", self.compute_device_cb.currentData(), persist=False)
+        self.settings.set("voice.stt_device", self.stt_device_cb.currentData(), persist=False)
 
         self.settings.set("voice.language_mode", self.lang_mode_cb.currentData(), persist=False)
         self.settings.set("voice.tts_engine", self.tts_engine_cb.currentData(), persist=False)
@@ -274,7 +328,14 @@ class SettingsPanel(QScrollArea):
         self.settings.set("voice.volume", round(self.vol_slider.value() / 100.0, 2), persist=False)
         self.settings.set("voice.push_to_talk", self.ptt_chk.isChecked(), persist=False)
         self.settings.set("voice.wake_word_enabled", self.wake_chk.isChecked(), persist=False)
+        self.settings.set("voice.hands_free_enabled", self.wake_chk.isChecked(), persist=False)
+        self.settings.set("voice.bare_wake_enabled", self.bare_wake_chk.isChecked(), persist=False)
+        self.settings.set("voice.continuous_listening", self.continuous_chk.isChecked(), persist=False)
+        self.settings.set("voice.chimes_enabled", self.chimes_chk.isChecked(), persist=False)
         self.settings.set("voice.wake_word", self.wake_word_edit.text().strip().lower() or "jarvis", persist=False)
+        self.settings.set("voice.follow_up_timeout_sec", round(self.followup_spin.value(), 1), persist=False)
+        self.settings.set("voice.silence_duration_sec", round(self.silence_spin.value(), 2), persist=False)
+        self.settings.set("voice.barge_in_sensitivity", self.barge_in_cb.currentData(), persist=False)
 
         self.settings.set("browser.preferred", self.browser_cb.currentData(), persist=False)
         self.settings.set("app.default_creation_location", self.default_loc_cb.currentData(), persist=False)

@@ -48,13 +48,15 @@ RECOMMENDED_MODELS: list[RecommendedModel] = [
 class ModelManager:
     """Resolves available Ollama models and switches safely without loading two heavy models at once."""
 
-    def __init__(self, settings: SettingsManager, client: OllamaClient | None = None) -> None:
+    def __init__(self, settings: SettingsManager, client: OllamaClient | None = None, gpu_manager=None) -> None:
         self.settings = settings
+        self.gpu_manager = gpu_manager
         self.client = client or OllamaClient(
             base_url=settings.get("ai.ollama_base_url", "http://127.0.0.1:11434"),
             timeout=float(settings.get("ai.request_timeout_seconds", 120)),
         )
         self._last_used_model: str | None = None
+        self._last_compute_pref: str | None = None
 
     def check_status(self) -> dict:
         running = self.client.is_running()
@@ -100,11 +102,28 @@ class ModelManager:
         return installed[0]
 
     def prepare_model(self, model_name: str) -> None:
-        """Unload previously loaded model if switching, to keep RTX 3050 6GB VRAM free."""
-        if self._last_used_model and self._last_used_model != model_name:
-            logger.info("Switching model %s -> %s; unloading previous model.", self._last_used_model, model_name)
+        """Unload previously loaded model if switching model or compute mode, keeping 6GB VRAM free."""
+        cur_pref = str(self.settings.get("ai.compute_device", "auto")).lower()
+        if self._last_used_model and (
+            self._last_used_model != model_name
+            or (self._last_compute_pref is not None and self._last_compute_pref != cur_pref)
+        ):
+            logger.info("Reloading model %s -> %s (device=%s); unloading previous model.", self._last_used_model, model_name, cur_pref)
             self.client.unload_model(self._last_used_model)
         self._last_used_model = model_name
+        self._last_compute_pref = cur_pref
+
+    def chat_kwargs(self) -> dict:
+        """Return device-aware num_gpu and gpu_manager options for OllamaClient.chat()."""
+        use_gpu = (
+            self.gpu_manager.should_use_gpu("llm")
+            if self.gpu_manager is not None
+            else str(self.settings.get("ai.compute_device", "auto")).lower() != "cpu"
+        )
+        return {
+            "num_gpu": None if use_gpu else 0,
+            "gpu_manager": self.gpu_manager,
+        }
 
     @staticmethod
     def get_download_instructions() -> str:

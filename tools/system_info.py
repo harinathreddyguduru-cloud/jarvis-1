@@ -24,6 +24,12 @@ class SystemSnapshot:
     gpu_vram_total_mb: int
     gpu_util_percent: int
     os_name: str
+    gpu_status: str = "Unknown"
+    active_device: str = "CPU"
+    current_ai_task: str = "Idle"
+    ollama_device: str = "CPU"
+    stt_device: str = "CPU"
+    tts_device: str = "CPU"
 
 
 _LAST_GPU_CHECK = 0.0
@@ -60,10 +66,29 @@ def query_gpu_info(cache_seconds: float = 5.0) -> tuple[str, int, int, int]:
     return _CACHED_GPU
 
 
-def get_system_snapshot() -> SystemSnapshot:
+def get_system_snapshot(gpu_manager=None) -> SystemSnapshot:
     vm = psutil.virtual_memory()
     disk = shutil.disk_usage("C:/")
     gpu_name, vram_used, vram_total, gpu_util = query_gpu_info()
+    gpu_status = "Available" if gpu_name != "N/A" else "Unavailable"
+    active_device = "GPU" if gpu_name != "N/A" else "CPU"
+    current_ai_task = "Idle"
+    ollama_device = "GPU" if gpu_name != "N/A" else "CPU"
+    stt_device = "CPU"
+    tts_device = "CPU"
+    if gpu_manager is not None:
+        gs = gpu_manager.get_snapshot(refresh_telemetry=False)
+        gpu_status = gs.status.value
+        active_device = gs.active_device
+        current_ai_task = gs.current_ai_task
+        ollama_device = gs.ollama_device
+        stt_device = gs.stt_device
+        tts_device = gs.tts_device
+        if gs.gpu_present and gpu_name == "N/A":
+            gpu_name = gs.gpu_name
+            vram_used = gs.vram_used_mb
+            vram_total = gs.vram_total_mb
+            gpu_util = gs.gpu_util_percent
     return SystemSnapshot(
         cpu_percent=psutil.cpu_percent(interval=0.1),
         ram_used_gb=round(vm.used / (1024**3), 2),
@@ -76,6 +101,12 @@ def get_system_snapshot() -> SystemSnapshot:
         gpu_vram_total_mb=vram_total,
         gpu_util_percent=gpu_util,
         os_name=f"{platform.system()} {platform.release()}",
+        gpu_status=gpu_status,
+        active_device=active_device,
+        current_ai_task=current_ai_task,
+        ollama_device=ollama_device,
+        stt_device=stt_device,
+        tts_device=tts_device,
     )
 
 

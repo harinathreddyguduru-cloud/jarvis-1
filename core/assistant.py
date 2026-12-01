@@ -13,13 +13,16 @@ from automation.application_control import ApplicationController
 from automation.browser_control import BrowserController
 from config.settings import SettingsManager
 from core.context_manager import ContextTracker
+from core.gpu_manager import GpuManager
 from core.intent import parse_structured_intent
 from core.logger import log_action
 from core.permissions import PermissionManager
 from core.planner import TaskPlanner
 from core.router import ToolRouter
+from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStatus
+from core.tool_registry import ToolRegistry
 from memory.conversation_manager import ConversationManager
 from memory.database import Database
 from memory.memory_manager import MemoryManager
@@ -33,7 +36,11 @@ from voice.speech_synthesis import SpeechSynthesizer
 
 logger = logging.getLogger("jarvis.assistant")
 
-STOP_RE = re.compile(r"^\s*(?:jarvis\s*,?\s*)?(?:stop|cancel|abort|aapu)\s*[!.]*\s*$", re.I)
+STOP_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|hi|hello)\s+)?jarvis\s*,?\s*(?:stop|cancel(?:\s+that)?|abort|aapu)\s*[!.]*\s*$"
+    r"|^\s*(?:stop|cancel(?:\s+that)?|abort|aapu)\s*[!.]*\s*$",
+    re.I,
+)
 
 
 class JarvisAssistant:
@@ -41,6 +48,7 @@ class JarvisAssistant:
 
     def __init__(self, settings: SettingsManager | None = None) -> None:
         self.settings = settings or SettingsManager()
+        self.gpu_manager = GpuManager(self.settings)
         self.db = Database(self.settings.get_data_dir() / "jarvis.db")
         self.memory = MemoryManager(self.db)
         self.conversations = ConversationManager(self.db)
@@ -48,9 +56,10 @@ class JarvisAssistant:
         self.reminders = ReminderManager(self.db)
         self.permissions = PermissionManager(self.settings)
         self.task_manager = TaskManager()
+        self.tool_registry = ToolRegistry()
 
-        self.model_manager = ModelManager(self.settings)
-        self.planner = TaskPlanner(self.model_manager)
+        self.model_manager = ModelManager(self.settings, gpu_manager=self.gpu_manager)
+        self.planner = TaskPlanner(self.model_manager, tool_registry=self.tool_registry)
 
         self.apps = ApplicationController(self.settings, self.permissions)
         self.browser = BrowserController(self.settings, self.permissions)
@@ -69,11 +78,13 @@ class JarvisAssistant:
             file_manager=self.file_manager,
             coding_agent=self.coding_agent,
             context=self.context,
+            tool_registry=self.tool_registry,
         )
+        self.session = ContinuousSessionEngine(self.context, self.apps.explorer, self.browser)
 
         self.microphone = MicrophoneRecorder()
-        self.stt = SpeechRecognizer(self.settings)
-        self.tts = SpeechSynthesizer(self.settings)
+        self.stt = SpeechRecognizer(self.settings, gpu_manager=self.gpu_manager)
+        self.tts = SpeechSynthesizer(self.settings, gpu_manager=self.gpu_manager)
 
     def handle_user_message(
         self,
@@ -84,30 +95,58 @@ class JarvisAssistant:
         if STOP_RE.match(text):
             cancelled = self.task_manager.cancel_active_task()
             self.tts.stop_speaking()
+            lang_style = detect_language_style(text)
+            te = lang_style != "english"
             task = self.task_manager.create_task(text)
             task.status = TaskStatus.COMPLETED
             task.final_response = (
                 f"Active task '{cancelled.user_request}' stopped safely."
                 if cancelled
-                else "Currently running tasks ఏమీ లేవు."
+                else ("Currently running tasks ఏమీ లేవు." if te else "There are no active tasks running right now.")
             )
-            task.spoken_response = "Task stop చేశాను." if cancelled else "Running tasks ఏమీ లేవు."
+            task.spoken_response = (
+                ("Task stop చేశాను." if cancelled else "Running tasks ఏమీ లేవు.")
+                if te
+                else ("Stopped the active task." if cancelled else "Nothing is running right now.")
+            )
             self.task_manager.update_task(task)
             return task
 
         lang_style = detect_language_style(text)
         self.conversations.add_message("user", text, language=lang_style)
 
-        task = self.task_manager.create_task(text)
-        task.status = TaskStatus.PLANNING
+        # Observe REAL Windows session state before deciding intent, task continuity, or tools
+        live_state = self.session.refresh_from_os(inspect_browser_uia=True)
+        existing_task = self.task_manager.get_active_task()
+        turn = self.session.classify_turn(text, active_task=existing_task)
+
+        can_continue_task = (
+            existing_task is not None
+            and turn.relation in ("continuation", "same_app_task")
+            and existing_task.status not in (TaskStatus.CANCELLED,)
+            and len(existing_task.steps) > 0
+        )
+
+        if can_continue_task:
+            task = existing_task
+            task.status = TaskStatus.UNDERSTANDING
+            if turn.active_app:
+                task.active_app = turn.active_app
+            session_bits = [b for b in (turn.active_site, turn.active_folder) if b]
+            task.active_session = " | ".join(session_bits) or task.active_session
+        else:
+            task = self.task_manager.create_task(text)
+            task.status = TaskStatus.UNDERSTANDING
+            task.active_app = turn.active_app or live_state.foreground_app
+            task.active_session = " | ".join(b for b in (live_state.browser_site, live_state.explorer_folder) if b)
         self.task_manager.update_task(task)
         if status_cb:
             status_cb("Understanding request...")
 
         lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
 
-        # Stage 1: Structured Intent & Context Resolution
-        intent = parse_structured_intent(text, self.context)
+        # Stage 1: Session-Aware Structured Intent & Context Resolution
+        intent = parse_structured_intent(text, self.context, session=self.session)
         if intent.handled and intent.action == "clarify":
             task.status = TaskStatus.WAITING_INPUT
             task.final_response = intent.clarify_message
@@ -128,10 +167,16 @@ class JarvisAssistant:
                 model_used="",
             )
         else:
-            history = self.conversations.get_recent_messages(limit=10)
+            task.status = TaskStatus.PLANNING
+            self.task_manager.update_task(task)
+            if status_cb:
+                status_cb("Planning autonomous execution...")
+            history = self.conversations.get_recent_messages(limit=8)
             mem_ctx = self.memory.build_context_snippet()
-            ctx_summary = self.context.to_prompt_summary()
-            combined_ctx = "\n\n".join(part for part in (mem_ctx, f"ACTIVE SESSION CONTEXT:\n{ctx_summary}" if ctx_summary else "") if part)
+            live_ctx = self.session.build_live_prompt_context()
+            combined_ctx = "\n\n".join(
+                part for part in (mem_ctx, f"LIVE COMPUTER & SESSION CONTEXT:\n{live_ctx}" if live_ctx else "") if part
+            )
 
             decision = self.planner.plan(
                 user_text=text,
@@ -167,14 +212,26 @@ class JarvisAssistant:
             self.memory.record_task(task.task_id, text, task.status.value, decision.reply)
             return task
 
-        # Multi-step execution
+        # Continuous Multi-Step Execution (appends follow-up steps without restarting completed ones!)
         from core.task_manager import TaskStep
 
         max_steps = int(self.settings.get("security.max_task_steps", 12))
-        task.steps = [
-            TaskStep(index=i, title=s.title, tool=s.tool, args=s.args)
-            for i, s in enumerate(decision.steps[:max_steps])
-        ]
+        start_idx = len(task.steps) if can_continue_task else 0
+        if can_continue_task:
+            if len(task.steps) + len(decision.steps) > max_steps:
+                # Trim oldest completed steps if long continuous session hits max_steps cap
+                keep = max(0, max_steps - len(decision.steps))
+                task.steps = task.steps[-keep:] if keep else []
+                for re_i, existing_s in enumerate(task.steps):
+                    existing_s.index = re_i
+                start_idx = len(task.steps)
+            for off, s in enumerate(decision.steps[:max_steps]):
+                task.steps.append(TaskStep(index=start_idx + off, title=s.title, tool=s.tool, args=s.args))
+        else:
+            task.steps = [
+                TaskStep(index=i, title=s.title, tool=s.tool, args=s.args)
+                for i, s in enumerate(decision.steps[:max_steps])
+            ]
         task.status = TaskStatus.RUNNING
         self.task_manager.update_task(task)
 
@@ -182,7 +239,8 @@ class JarvisAssistant:
         tool_records: list[tuple[str, bool, object, str]] = []
         any_failed = False
 
-        for idx, step in enumerate(task.steps):
+        for idx in range(start_idx, len(task.steps)):
+            step = task.steps[idx]
             if task.is_cancelled:
                 step.status = StepStatus.SKIPPED
                 task.status = TaskStatus.CANCELLED
@@ -194,12 +252,36 @@ class JarvisAssistant:
 
             task.current_step_index = idx
             task.current_tool = step.tool
+            tdef = self.tool_registry.get(step.tool)
+            if tdef and tdef.requires_confirmation:
+                task.authorization_required = True
+                task.authorization_note = f"Requires {tdef.risk_level.value} authorization ({step.tool})"
+            task.status = TaskStatus.EXECUTING
             step.status = StepStatus.RUNNING
             self.task_manager.update_task(task)
             if status_cb:
-                status_cb(f"Step {idx + 1}/{len(task.steps)}: {step.title}")
+                status_cb(f"Executing {idx + 1}/{len(task.steps)}: {step.title}")
 
             res = self.router.execute(step.tool, step.args, progress_cb=status_cb)
+
+            task.status = TaskStatus.VERIFYING
+            self.task_manager.update_task(task)
+
+            # Bounded Error Recovery if tool failed (never loops infinitely!)
+            if not res.ok and not task.is_cancelled:
+                rec_step = self._choose_fallback_step(step, res.summary, decision.model_used)
+                if rec_step is not None:
+                    task.status = TaskStatus.RECOVERING
+                    step.status = StepStatus.RECOVERING
+                    task.current_tool = rec_step.tool
+                    self.task_manager.update_task(task)
+                    if status_cb:
+                        status_cb(f"Recovering via {rec_step.tool}...")
+                    rec_res = self.router.execute(rec_step.tool, rec_step.args, progress_cb=status_cb)
+                    if rec_res.ok:
+                        step.recovery_note = f"Recovered via {rec_step.tool}"
+                        res = rec_res
+
             step.result = res.summary
             step.verification = res.verification
             tool_records.append((step.tool, res.ok, res.data, res.summary))
@@ -222,12 +304,27 @@ class JarvisAssistant:
         # Synthesize detailed visual response & separate concise spoken response
         if used_structured_intent and len(tool_records) == 1 and tool_records[0][0] in (
             "folder_create", "file_create", "open_item", "folder_open", "file_open",
-            "delete_item", "rename_item", "move_item", "copy_item", "browser_open", "app_open", "file_search",
+            "delete_item", "rename_item", "move_item", "copy_item", "browser_open",
+            "app_open", "system_app_open", "file_search",
+            "system_setting_get", "system_setting_set", "diagnose_slow_pc",
+            "network_diagnostics", "security_status", "firewall_control",
+            "service_manage", "process_manage", "startup_manage", "software_manage",
+            "env_var_manage", "registry_read", "registry_search", "registry_modify",
+            "registry_rollback", "uia_inspect", "uia_click", "uia_set_text",
+            "window_manage", "keyboard_mouse",
+            "browser_select_result", "browser_back", "media_control", "explorer_back",
         ):
             final_reply = "\n\n".join(step_outputs)
         else:
-            final_reply = self._synthesize_response(text, step_outputs, decision.model_used, lang_mode)
+            synth_model = decision.model_used or self.model_manager.resolve_model("main") or ""
+            final_reply = self._synthesize_response(text, step_outputs, synth_model, lang_mode)
 
+        # Refresh session metadata after execution so UI/followup always reflects current state
+        post_state = self.session.refresh_from_os(inspect_browser_uia=False)
+        task.active_app = self.session.active_workflow_app or post_state.foreground_app or task.active_app
+        task.active_session = " | ".join(
+            b for b in (post_state.browser_site or self.browser.active_site, post_state.explorer_folder or self.apps.explorer.last_folder) if b
+        ) or task.active_session
         task.current_tool = ""
         task.status = TaskStatus.FAILED if (any_failed and len(step_outputs) == 1) else TaskStatus.COMPLETED
         task.final_response = final_reply
@@ -237,6 +334,41 @@ class JarvisAssistant:
         self.memory.record_task(task.task_id, text, task.status.value, final_reply[:300])
         log_action("task_complete", task.status.value, {"task_id": task.task_id, "steps": len(task.steps)})
         return task
+
+    def _choose_fallback_step(self, failed_step, error_text: str, model: str):
+        """Select a safe alternative strategy when a tool step fails."""
+        from core.planner import PlannedStep
+
+        tool = failed_step.tool
+        args = failed_step.args or {}
+        if tool == "system_app_open":
+            app = str(args.get("app_name", "")).strip()
+            if app:
+                return PlannedStep(title=f"Fallback launch '{app}'", tool="app_open", args={"app_name": app})
+        if tool == "system_setting_set":
+            setting = str(args.get("setting", "")).lower()
+            uri_map = {
+                "bluetooth": ("Bluetooth Settings", "ms-settings:bluetooth"),
+                "wifi": ("Wi-Fi Settings", "ms-settings:network-wifi"),
+                "night_light": ("Night Light Settings", "ms-settings:nightlight"),
+                "display_resolution": ("Display Settings", "ms-settings:display"),
+            }
+            if setting in uri_map and "settings" not in error_text.lower():
+                label, uri = uri_map[setting]
+                return PlannedStep(
+                    title=f"Open {label} fallback",
+                    tool="system_app_open",
+                    args={"canonical_id": "windows_settings", "app_name": label, "uri_override": uri},
+                )
+        if model:
+            return self.planner.recover_step(
+                user_text=failed_step.title,
+                failed_tool=tool,
+                failed_args=args,
+                error_text=error_text,
+                context_summary=self.context.to_prompt_summary(),
+            )
+        return None
 
     def _synthesize_response(
         self,
@@ -249,12 +381,14 @@ class JarvisAssistant:
         if not model:
             return joined
 
+        lang_style = detect_language_style(user_text)
+        lang_hint = "English only (zero Telugu words)" if lang_style == "english" else lang_mode
         prompt = (
             f"User request: {user_text}\n\n"
             f"Verified tool execution results:\n{joined}\n\n"
-            "Write a clear, helpful 2-4 sentence summary based strictly on the verified tool results above. "
-            "Match the user's script: if they wrote in English use Indian English; if they wrote in Roman Telugu use natural Andhra Roman Telugu + English (in Latin letters); use Telugu Unicode only if they wrote in Telugu Unicode. "
-            "MUST include the actual titles, file paths, counts, or error details from above—never reply with just 'checking...'. "
+            "Write a clear, helpful 2-3 sentence summary based strictly on the verified tool results above. "
+            "If the user spoke English, respond in crisp natural English ONLY. If they spoke Roman Telugu + English, respond in natural Andhra Roman Telugu + English. "
+            "MUST include the actual titles, counts, or error details from above—never reply with just 'checking...'. "
             "Do NOT claim success if any step failed.\n"
             'Return STRICT JSON ONLY: {"reply": "your informative response"}'
         )
@@ -262,7 +396,7 @@ class JarvisAssistant:
             raw = self.model_manager.client.chat(
                 model=model,
                 messages=[
-                    {"role": "system", "content": JARVIS_PERSONA_PROMPT + f"\nLanguage mode: {lang_mode}"},
+                    {"role": "system", "content": JARVIS_PERSONA_PROMPT + f"\nLanguage style for this reply: {lang_hint}"},
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.25,
@@ -270,6 +404,7 @@ class JarvisAssistant:
                 keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
                 format_json=True,
                 think=False,
+                **self.model_manager.chat_kwargs(),
             )
             import json
             data = json.loads(raw)

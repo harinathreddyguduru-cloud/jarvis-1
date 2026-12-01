@@ -172,6 +172,14 @@ def format_spoken_response(
                 else "The web search failed. Please check the screen details."
             )
 
+        if last_tool == "summarize_last_search":
+            clean = _strip_technical_noise(task.final_response)
+            sentences = re.split(r"(?<=[.!?])\s+", clean)
+            concise = " ".join(sentences[:3]).strip()
+            if len(concise) > 260:
+                concise = concise[:257].rsplit(" ", 1)[0] + "..."
+            return concise or ("Recent search results ఏమీ లేవు." if te else "I couldn't find recent results to summarize.")
+
         if last_tool == "file_search":
             count = len(last_data) if isinstance(last_data, list) else 0
             if count == 0:
@@ -191,6 +199,16 @@ def format_spoken_response(
                 "Folder scan complete. Delete candidates list screen meeda చూపిస్తున్నాను."
                 if te
                 else "Folder scan complete. I listed the cleanup candidates on screen."
+            )
+
+        if last_tool == "system_app_open":
+            display = last_data.get("display_name", "System app") if isinstance(last_data, dict) else "System app"
+            if last_ok:
+                return f"{display} open చేశాను." if te else f"Opened {display}."
+            return (
+                f"{display} open అవ్వలేదు. Launch error వచ్చింది."
+                if te
+                else f"Could not open {display}. A launch error occurred."
             )
 
         if last_tool == "app_open":
@@ -221,6 +239,36 @@ def format_spoken_response(
                 if te
                 else "I have displayed your system health details on screen."
             )
+
+        if last_tool in ("system_setting_set", "system_setting_get"):
+            clean = _strip_technical_noise(last_summary)
+            return clean[:200] if clean else ("Settings update చేశాను." if te else "Setting updated.")
+
+        if last_tool == "diagnose_slow_pc":
+            if isinstance(last_data, dict) and last_data.get("cleaned_mb", 0) > 0:
+                return (
+                    f"PC scan చేసి {last_data['cleaned_mb']} MB temporary files clean చేశాను. Full report screen meeda ఉంది."
+                    if te
+                    else f"Diagnosed your PC and cleaned {last_data['cleaned_mb']} MB of stale temp files. Check the screen for the full breakdown."
+                )
+            return (
+                "System performance diagnostics complete. Details screen meeda చూపిస్తున్నాను."
+                if te
+                else "System performance diagnostics complete. Check the screen for the top CPU, RAM, and startup findings."
+            )
+
+        if last_tool in (
+            "browser_select_result", "browser_back", "explorer_back", "media_control",
+            "network_diagnostics", "security_status", "firewall_control",
+            "service_manage", "process_manage", "startup_manage",
+            "software_manage", "env_var_manage",
+            "registry_read", "registry_search", "registry_modify", "registry_rollback",
+            "uia_inspect", "uia_click", "uia_set_text", "window_manage", "keyboard_mouse",
+        ):
+            first_line = _strip_technical_noise(last_summary.splitlines()[0] if last_summary else "")
+            if last_ok:
+                return first_line[:200] if first_line else ("Action complete చేశాను." if te else "Completed.")
+            return first_line[:200] if first_line else ("Action complete కాలేదు. Screen check cheyyandi." if te else "Could not complete that action. Check the screen for details.")
 
     # Conversational / clarification fallback: strip paths/URLs and keep brief
     clean = _strip_technical_noise(task.final_response)

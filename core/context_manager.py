@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -42,7 +43,12 @@ class ContextTracker:
         self.last_browser: str = ""
         self.last_url: str = ""
         self.last_app: str = ""
+        self.last_system_app: str = ""
         self.last_search_results: list[dict[str, str]] = []
+        self.last_search_query: str = ""
+        self.last_search_content: str = ""
+        self.pending_choices: list[dict[str, str]] = []
+        self.pending_action: str = ""
         self._load_recent_from_db()
 
     def _load_recent_from_db(self) -> None:
@@ -115,6 +121,8 @@ class ContextTracker:
                 self.last_browser = location_label
         elif kind == "app":
             self.last_app = name
+            if location_label == "system_app":
+                self.last_system_app = name
 
         try:
             with self.db._lock, self.db.connect() as conn:
@@ -131,6 +139,41 @@ class ContextTracker:
 
     def record_search_results(self, results: list[dict[str, str]]) -> None:
         self.last_search_results = results[:15]
+
+    def record_search_content(self, query: str, content: str) -> None:
+        self.last_search_query = query.strip()
+        self.last_search_content = content.strip()[:4000]
+
+    def set_pending_choices(self, choices: list[dict[str, str]], action: str = "open") -> None:
+        self.pending_choices = choices[:10]
+        self.pending_action = action
+
+    def clear_pending_choices(self) -> None:
+        self.pending_choices = []
+        self.pending_action = ""
+
+    def resolve_ordinal_choice(self, text: str) -> dict[str, str] | None:
+        """Resolve '2nd one', 'second', '1', 'rendodi' against latest clarification choices."""
+        if not self.pending_choices:
+            return None
+        low = text.strip().lower()
+        ordinals: dict[str, int] = {
+            "1": 0, "1st": 0, "first": 0, "first one": 0, "1st one": 0, "modatidi": 0, "oka": 0,
+            "2": 1, "2nd": 1, "second": 1, "second one": 1, "2nd one": 1, "rendodi": 1, "rendo": 1,
+            "3": 2, "3rd": 2, "third": 2, "third one": 2, "3rd one": 2, "mudodi": 2,
+            "4": 3, "4th": 3, "fourth": 3, "fourth one": 3, "4th one": 3,
+            "5": 4, "5th": 4, "fifth": 4, "fifth one": 4, "5th one": 4,
+        }
+        cleaned = low.strip(" .!?")
+        idx = ordinals.get(cleaned)
+        if idx is None:
+            for key, val in ordinals.items():
+                if len(key) >= 3 and re.search(rf"\b{re.escape(key)}\b", cleaned):
+                    idx = val
+                    break
+        if idx is not None and 0 <= idx < len(self.pending_choices):
+            return self.pending_choices[idx]
+        return None
 
     def get_active_filesystem_item(self, expected_kind: str = "auto") -> ContextItem | None:
         """Return the most relevant recent file/folder for pronoun references like 'it' / 'that'."""
@@ -214,7 +257,10 @@ class ContextTracker:
         self.last_browser = ""
         self.last_url = ""
         self.last_app = ""
+        self.last_system_app = ""
         self.last_search_results.clear()
+        self.pending_choices.clear()
+        self.pending_action = ""
         try:
             with self.db._lock, self.db.connect() as conn:
                 conn.execute("DELETE FROM context_entities")

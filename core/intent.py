@@ -6,6 +6,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from automation.system_apps import (
+    resolve_settings_section,
+    resolve_system_app,
+)
 from core.context_manager import ContextTracker
 from voice.language_handler import detect_language_style
 
@@ -94,51 +98,617 @@ def _clean_entity_name(raw: str) -> str:
     return s
 
 
-def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentParseResult:
+def parse_structured_intent(
+    user_text: str,
+    context: ContextTracker,
+    session=None,
+) -> IntentParseResult:
     """
-    Deterministic high-precision NLU parser for clear/contextual English & Andhra Telugu-English commands.
-    Falls back (`handled=False`) to the local Ollama planner for complex, conversational, or coding queries.
+    Context-aware NLU & session-continuity resolver for English & Andhra Telugu-English commands.
+    Inspects active session state (Browser/Explorer/Workflow/ContextTracker) before routing tools.
+    Falls back (`handled=False`) to the local Ollama planner for complex/open-ended queries.
     """
     raw = user_text.strip()
     low = raw.lower()
     lang_style = detect_language_style(raw)
 
-    # Strip leading wake word "Jarvis," if present
-    cleaned = re.sub(r"^\s*jarvis\s*[,:-]?\s*", "", raw, flags=re.I).strip()
+    # Strip leading wake word "Hey Jarvis," / "Jarvis," if present
+    cleaned = re.sub(r"^\s*(?:(?:hey|ok|hi|hello)\s+)?jarvis\s*[,.:;\-]?\s*", "", raw, flags=re.I).strip()
+    # Normalize common Whisper homophone "low" -> "lo" after known Telugu-mix location/browser words
+    cleaned = re.sub(
+        r"\b(desktop|documents|docs|downloads|pictures|videos|music|brave|edge|folder|file|it|that|this)\s+low\b",
+        r"\1 lo",
+        cleaned,
+        flags=re.I,
+    )
     clow = cleaned.lower()
 
-    # 1. Browser + Website / Search (never confuse browser and website!)
+    active_app = ""
+    active_browser = ""
+    active_site = ""
+    active_folder = str(context.current_directory) if context.current_directory else ""
+    if session is not None:
+        st = session.state
+        active_app = session.active_workflow_app or st.foreground_app
+        active_browser = st.active_browser or session.browser.active_browser
+        active_site = st.browser_site or session.browser.active_site
+        if st.explorer_folder:
+            active_folder = st.explorer_folder
+
+    new_win_req = bool(re.search(r"\b(another|new|second|separate)\s+(?:file\s+explorer\s+|explorer\s+|browser\s+)?window\b", clow))
+    new_tab_req = bool(re.search(r"\b(new|another|separate)\s+tab\b", clow))
+
+    # -2. Contextual Session Navigation & Media Controls ("Go back", "Play it", "Pause it", "Close it")
+    if re.search(r"^(?:go\s+back|back|previous\s+folder|previous\s+page|venakki\s*vellu)\s*[.!?]*$", clow):
+        if active_app in ("brave", "edge") or (active_browser and active_app != "explorer"):
+            return IntentParseResult(
+                handled=True,
+                action="browser_back",
+                language_style=lang_style,
+                steps=[IntentStep(title="Navigate back in browser", tool="browser_back", args={"browser": active_browser})],
+            )
+        return IntentParseResult(
+            handled=True,
+            action="explorer_back",
+            language_style=lang_style,
+            steps=[IntentStep(title="Navigate back in File Explorer", tool="explorer_back", args={})],
+        )
+
+    if re.search(r"^(?:play|resume)(?:\s+(?:it|that|the\s+video|video|song|music))?\s*[.!?]*$", clow):
+        return IntentParseResult(
+            handled=True,
+            action="media_control",
+            language_style=lang_style,
+            steps=[IntentStep(title="Play active media", tool="media_control", args={"action": "play", "browser": active_browser})],
+        )
+
+    if re.search(r"^(?:pause)(?:\s+(?:it|that|the\s+video|video|song|music))?\s*[.!?]*$", clow):
+        return IntentParseResult(
+            handled=True,
+            action="media_control",
+            language_style=lang_style,
+            steps=[IntentStep(title="Pause active media", tool="media_control", args={"action": "pause", "browser": active_browser})],
+        )
+
+    if re.search(r"^(?:close)\s+(?:it|that|this|the\s+window|current\s+window)\s*[.!?]*$", clow):
+        target_title = session.state.foreground_title if (session and "jarvis" not in session.state.foreground_title.lower()) else ""
+        return IntentParseResult(
+            handled=True,
+            action="window_manage",
+            language_style=lang_style,
+            steps=[IntentStep(title="Close active window", tool="window_manage", args={"action": "close", "title": target_title})],
+        )
+
+    # -1c. Browser result selection when no local clarification choices are pending ("Open the first one", "Open the first video")
+    m_res_ord = re.search(
+        r"\b(?:(1st|first|one|modati\w*)|(2nd|second|rend\w*)|(3rd|third|mud\w*)|(4th|fourth)|(5th|fifth))\b.*\b(?:one|video|result|link|hit)\b"
+        r"|\b(?:open|play|select|click)\s+(?:the\s+)?(?:(1st|first)|(2nd|second)|(3rd|third)|(4th|fourth)|(5th|fifth))(?:\s+(?:one|video|result|link))?\s*[.!?]*$",
+        clow,
+    )
+    if m_res_ord and not context.pending_choices and session is not None and session.browser.last_hits:
+        idx_map = [1, 2, 3, 4, 5]
+        chosen_idx = 1
+        groups = [g for g in m_res_ord.groups()]
+        for gi, gval in enumerate(groups):
+            if gval:
+                chosen_idx = idx_map[gi % 5]
+                break
+        return IntentParseResult(
+            handled=True,
+            action="browser_select_result",
+            language_style=lang_style,
+            steps=[
+                IntentStep(
+                    title=f"Open result #{chosen_idx} in active {active_browser or 'browser'} tab",
+                    tool="browser_select_result",
+                    args={"index": chosen_idx, "browser": active_browser, "new_tab": new_tab_req},
+                )
+            ],
+        )
+
+    # -1. Context-aware follow-up: "Summarize what you found" / "Summarize that"
+    if re.search(r"\b(summarize|summary|tldr)\b", clow) and re.search(
+        r"\b(what you found|found|results|that|it|search|news|article|page|cheppu)\b",
+        clow,
+    ):
+        if context.last_search_content:
+            return IntentParseResult(
+                handled=True,
+                action="summarize_last_search",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Summarize findings for '{context.last_search_query or 'recent search'}'",
+                        tool="summarize_last_search",
+                        args={},
+                    )
+                ],
+                entities={"query": context.last_search_query},
+            )
+
+    # -1b. Context-aware coding inside active created/opened folder ("Write Python code for this project")
+    if (
+        re.search(r"\b(write|create|build|generate|make)\b", clow)
+        and re.search(r"\b(python|script|code|program|app)\b", clow)
+        and re.search(r"\b(this project|this folder|it|that|for it|in it|for this)\b", clow)
+    ):
+        active_folder = context.get_active_folder()
+        if active_folder is not None:
+            lang_name = "python" if "python" in clow or "script" in clow else "python"
+            return IntentParseResult(
+                handled=True,
+                action="coding_create_and_run",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Write {lang_name} code in {active_folder.name}",
+                        tool="coding_create_and_run",
+                        args={
+                            "project_name": active_folder.name,
+                            "requirements": f"Create a clean, runnable Python project inside {active_folder.name} for: {cleaned}",
+                            "language": lang_name,
+                            "target_dir": active_folder.path,
+                        },
+                    )
+                ],
+                entities={"project_name": active_folder.name, "target_dir": active_folder.path},
+            )
+
+    # 0. Clarification Ordinal Selection ("2nd one", "Second one", "rendodi", "1")
+    chosen = context.resolve_ordinal_choice(cleaned)
+    if chosen is not None:
+        context.clear_pending_choices()
+        ckind = chosen.get("kind", "auto")
+        if ckind == "system_app":
+            return IntentParseResult(
+                handled=True,
+                action="system_app_open",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Open {chosen.get('name', 'System App')}",
+                        tool="system_app_open",
+                        args={"canonical_id": chosen.get("path", ""), "app_name": chosen.get("name", "")},
+                    )
+                ],
+                entities=chosen,
+            )
+        return IntentParseResult(
+            handled=True,
+            action="open_item",
+            language_style=lang_style,
+            steps=[
+                IntentStep(
+                    title=f"Open {chosen.get('name', 'selected item')}",
+                    tool="open_item",
+                    args={"target": chosen.get("path", ""), "kind": ckind},
+                )
+            ],
+            entities=chosen,
+        )
+
+    # 0b. Registry Modification Safety Guard (never confuse opening Regedit with editing keys)
+    if re.search(r"\b(registry|regedit)\b", clow) and re.search(
+        r"\b(modify|edit|change|add|create|set|delete|remove|update)\s+(?:a\s+|the\s+)?(?:registry|key|value|dword|string)\b",
+        clow,
+    ):
+        return IntentParseResult(
+            handled=True,
+            action="clarify",
+            language_style=lang_style,
+            clarify_message=(
+                "Registry modification carries system stability risk. Please share the exact Registry key path, "
+                "value name, and desired data so I can show the risk, create a backup (.reg export), and ask for your explicit approval first."
+            ),
+        )
+
+    # 0c. Explicit File Search BEFORE any application resolution ("Find settings.py in my JARVIS project", "Find the settings file")
+    is_explicit_search = bool(re.search(r"\b(find|search|locate|ekkada undho|sambandhinchina|chudu)\b", clow))
+    has_file_or_project_cue = bool(
+        re.search(r"\b[a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6}\b", clow)
+        or re.search(r"\b(file|files|folder|folders|project|album|document|documents|notes|panel)\b", clow)
+    )
+    if is_explicit_search and has_file_or_project_cue and not re.search(r"\b(brave|edge|web|google|internet|online)\b", clow):
+        folder_scope = "jarvis_project" if re.search(r"\bjarvis\b", clow) else ""
+        if not folder_scope:
+            loc, _ = _extract_location(cleaned)
+            folder_scope = loc if loc != "current" else ""
+        return IntentParseResult(
+            handled=True,
+            action="file_search",
+            language_style=lang_style,
+            steps=[
+                IntentStep(
+                    title=f"Search files matching '{cleaned}'",
+                    tool="file_search",
+                    args={"query": cleaned, "folder": folder_scope},
+                )
+            ],
+            entities={"query": cleaned, "folder": folder_scope},
+        )
+
+    # 0d. Explicit file/project-specific open ("Open settings.py", "Open the settings panel in my JARVIS application")
+    m_ext_file = re.search(r"\b([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6})\b", cleaned)
+    if (m_ext_file or re.search(r"\b(in my jarvis|jarvis project|jarvis application|settings panel)\b", clow)) and re.search(
+        r"\b(open|edit|show|view|launch|chey|cheyyi)\b", clow
+    ):
+        target_name = m_ext_file.group(1) if m_ext_file else re.sub(
+            r"\b(open|edit|show|view|in|my|the|jarvis|project|application|app|file|chey|cheyyi)\b",
+            " ",
+            cleaned,
+            flags=re.I,
+        )
+        target_name = re.sub(r"\s+", " ", target_name).strip(" .,'\"")
+        if target_name:
+            return IntentParseResult(
+                handled=True,
+                action="open_item",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Locate and open '{target_name}'",
+                        tool="open_item",
+                        args={"target": target_name, "kind": "file"},
+                    )
+                ],
+                entities={"target": target_name, "kind": "file"},
+            )
+
+    # 0e. Context-aware follow-ups: "Edit it" / Settings section ("System section open chey")
+    if re.search(r"^\s*(?:edit|modify)\s+(?:it|that|this|idhi|adhi)\s*[.!?]*$", clow):
+        resolved = context.resolve_reference("it", expected_kind="file")
+        if resolved:
+            return IntentParseResult(
+                handled=True,
+                action="open_item",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Open '{resolved.name}' for editing",
+                        tool="open_item",
+                        args={"target": resolved.path, "kind": "file"},
+                    )
+                ],
+                entities={"target": resolved.path, "name": resolved.name, "kind": "file"},
+            )
+
+    # 0d5. Direct Windows System Control & Diagnostics (changes state directly instead of only opening Settings!)
+    # Bluetooth / Wi-Fi on/off
+    m_radio = re.search(
+        r"\b(bluetooth|wi-?fi|wifi)\b.*\b(on|off|enable|disable|connect|disconnect|toggle)\b"
+        r"|\b(turn|switch|enable|disable)\b.*\b(bluetooth|wi-?fi|wifi)\b",
+        clow,
+    )
+    if m_radio and not re.search(r"\b(settings\s+open|open\s+.*settings)\b", clow):
+        target_radio = "bluetooth" if "bluetooth" in clow else "wifi"
+        turn_on = "on" if re.search(r"\b(on|enable|connect)\b", clow) and not re.search(r"\b(off|disable|disconnect)\b", clow) else "off"
+        return IntentParseResult(
+            handled=True,
+            action="system_setting_set",
+            language_style=lang_style,
+            steps=[
+                IntentStep(
+                    title=f"Turn {target_radio.title()} {turn_on}",
+                    tool="system_setting_set",
+                    args={"setting": target_radio, "value": turn_on},
+                )
+            ],
+            entities={"setting": target_radio, "value": turn_on},
+        )
+
+    # Volume / Mute direct control
+    if re.search(r"\b(volume|sound|audio|mute|unmute)\b", clow) and not re.search(r"\b(settings|mixer)\b.*\bopen\b", clow):
+        if re.search(r"\b(unmute)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Unmute system audio", tool="system_setting_set", args={"setting": "mute", "value": "off"})],
+            )
+        if re.search(r"\b(mute)\b", clow) and not re.search(r"\bmic\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Mute system audio", tool="system_setting_set", args={"setting": "mute", "value": "on"})],
+            )
+        m_vol = re.search(r"\b(\d{1,3})\s*%?", clow)
+        if m_vol:
+            v = str(max(0, min(100, int(m_vol.group(1)))))
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title=f"Set volume to {v}%", tool="system_setting_set", args={"setting": "volume", "value": v})],
+            )
+        if re.search(r"\b(up|increase|penchu|raise|louder|high)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Increase volume", tool="system_setting_set", args={"setting": "volume", "value": "up"})],
+            )
+        if re.search(r"\b(down|decrease|thagginchu|lower|quieter)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Decrease volume", tool="system_setting_set", args={"setting": "volume", "value": "down"})],
+            )
+        if re.search(r"\b(check|what|current|get|level|status)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_get",
+                language_style=lang_style,
+                steps=[IntentStep(title="Check system volume", tool="system_setting_get", args={"setting": "volume"})],
+            )
+
+    # Brightness direct control
+    if re.search(r"\b(brightness)\b", clow):
+        m_br = re.search(r"\b(\d{1,3})\s*%?", clow)
+        if m_br:
+            b = str(max(0, min(100, int(m_br.group(1)))))
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title=f"Set brightness to {b}%", tool="system_setting_set", args={"setting": "brightness", "value": b})],
+            )
+        if re.search(r"\b(up|increase|penchu|raise|high)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Increase brightness", tool="system_setting_set", args={"setting": "brightness", "value": "up"})],
+            )
+        if re.search(r"\b(down|decrease|thagginchu|lower|dim)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_set",
+                language_style=lang_style,
+                steps=[IntentStep(title="Decrease brightness", tool="system_setting_set", args={"setting": "brightness", "value": "down"})],
+            )
+        if re.search(r"\b(check|what|current|get)\b", clow):
+            return IntentParseResult(
+                handled=True,
+                action="system_setting_get",
+                language_style=lang_style,
+                steps=[IntentStep(title="Check screen brightness", tool="system_setting_get", args={"setting": "brightness"})],
+            )
+
+    # Dark Mode / Light Mode / Night Light / Power Plan / DND
+    if re.search(r"\b(dark\s+mode|light\s+mode|dark\s+theme|light\s+theme)\b", clow):
+        on = "dark" in clow
+        return IntentParseResult(
+            handled=True,
+            action="system_setting_set",
+            language_style=lang_style,
+            steps=[IntentStep(title=f"Enable {'Dark' if on else 'Light'} Mode", tool="system_setting_set", args={"setting": "dark_mode", "value": "on" if on else "off"})],
+        )
+    if re.search(r"\bnight\s+light\b", clow) and re.search(r"\b(on|off|enable|disable|toggle)\b", clow):
+        val = "off" if re.search(r"\b(off|disable)\b", clow) else "on"
+        return IntentParseResult(
+            handled=True,
+            action="system_setting_set",
+            language_style=lang_style,
+            steps=[IntentStep(title=f"Turn Night Light {val}", tool="system_setting_set", args={"setting": "night_light", "value": val})],
+        )
+    if re.search(r"\b(power\s+plan|balanced|high\s+performance|power\s+saver)\b", clow) and re.search(r"\b(set|switch|change|use|enable|activate|check|what)\b", clow):
+        if "high performance" in clow:
+            return IntentParseResult(handled=True, action="system_setting_set", language_style=lang_style, steps=[IntentStep(title="Switch to High Performance power plan", tool="system_setting_set", args={"setting": "power_plan", "value": "high_performance"})])
+        if "power saver" in clow:
+            return IntentParseResult(handled=True, action="system_setting_set", language_style=lang_style, steps=[IntentStep(title="Switch to Power Saver plan", tool="system_setting_set", args={"setting": "power_plan", "value": "power_saver"})])
+        if "balanced" in clow:
+            return IntentParseResult(handled=True, action="system_setting_set", language_style=lang_style, steps=[IntentStep(title="Switch to Balanced power plan", tool="system_setting_set", args={"setting": "power_plan", "value": "balanced"})])
+        return IntentParseResult(handled=True, action="system_setting_get", language_style=lang_style, steps=[IntentStep(title="Check active power plan", tool="system_setting_get", args={"setting": "power_plan"})])
+
+    # Slow PC / Optimize / Make computer faster
+    if re.search(r"\b(make\s+my\s+(?:pc|computer|laptop)\s+faster|why\s+(?:is\s+)?my\s+(?:pc|computer|laptop)\s+(?:so\s+)?slow|speed\s+up|optimize\s+(?:my\s+)?(?:pc|computer|laptop)|pc\s+slow)\b", clow):
+        clean_it = bool(re.search(r"\b(faster|speed\s+up|optimize|clean)\b", clow))
+        return IntentParseResult(
+            handled=True,
+            action="diagnose_slow_pc",
+            language_style=lang_style,
+            steps=[
+                IntentStep(
+                    title="Inspect CPU, RAM, startup apps & temp files",
+                    tool="diagnose_slow_pc",
+                    args={"apply_safe_cleanup": clean_it},
+                )
+            ],
+        )
+
+    # Network troubleshooting / Defender & Firewall status / Battery / Services / Startup / Software
+    if re.search(r"\b(troubleshoot\s+network|internet\s+(?:not\s+working|issue|slow)|flush\s+dns|check\s+(?:my\s+)?(?:network|internet)\s*(?:connection|status)?)\b", clow):
+        repair = bool(re.search(r"\b(flush|fix|repair|troubleshoot)\b", clow))
+        return IntentParseResult(
+            handled=True,
+            action="network_diagnostics",
+            language_style=lang_style,
+            steps=[IntentStep(title="Run network & DNS diagnostics", tool="network_diagnostics", args={"repair": repair})],
+        )
+    if re.search(r"\b(defender|antivirus|firewall)\b", clow) and re.search(r"\b(check|status|enabled|running|inspect)\b", clow):
+        return IntentParseResult(
+            handled=True,
+            action="security_status",
+            language_style=lang_style,
+            steps=[IntentStep(title="Check Windows Defender & Firewall status", tool="security_status", args={})],
+        )
+    if re.search(r"\b(startup\s+(?:apps|programs)|check\s+startup)\b", clow) and not re.search(r"\b(open|settings)\b", clow):
+        return IntentParseResult(
+            handled=True,
+            action="startup_manage",
+            language_style=lang_style,
+            steps=[IntentStep(title="Inspect Windows startup programs", tool="startup_manage", args={"action": "list"})],
+        )
+    if re.search(r"\b(list|show|check)\s+(?:running\s+)?services\b", clow):
+        return IntentParseResult(
+            handled=True,
+            action="service_manage",
+            language_style=lang_style,
+            steps=[IntentStep(title="List Windows services", tool="service_manage", args={"action": "list"})],
+        )
+    if re.search(r"\b(check\s+battery|battery\s+(?:level|percentage|status))\b", clow):
+        return IntentParseResult(
+            handled=True,
+            action="system_setting_get",
+            language_style=lang_style,
+            steps=[IntentStep(title="Check battery status", tool="system_setting_get", args={"setting": "battery"})],
+        )
+    if re.search(r"\bcheck\s+(?:missing\s+|broken\s+)?drivers\b", clow):
+        return IntentParseResult(
+            handled=True,
+            action="software_manage",
+            language_style=lang_style,
+            steps=[IntentStep(title="Inspect device driver status", tool="software_manage", args={"action": "drivers"})],
+        )
+
+    if context.last_system_app == "windows_settings" or re.search(r"\bsection\b", clow):
+        sec = resolve_settings_section(cleaned)
+        if sec is not None and re.search(r"\b(section|open|go to|chey|cheyyi|ki|loki|vellu|vellandi|chudu)\b", clow):
+            sec_label, sec_uri = sec
+            return IntentParseResult(
+                handled=True,
+                action="system_app_open",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Open {sec_label}",
+                        tool="system_app_open",
+                        args={
+                            "canonical_id": "windows_settings",
+                            "app_name": sec_label,
+                            "uri_override": sec_uri,
+                        },
+                    )
+                ],
+                entities={"app_name": sec_label, "uri": sec_uri},
+            )
+
+    # 0f. Explicit Windows System Application Match (English + Telugu + Roman Telugu)
+    # Recognize "Settings open chey", "Settings ki vellandi", "Task manager chudali", "Windows settings loki vellali", "Control Panel open cheyyava?"
+    has_app_action_cue = bool(
+        re.search(
+            r"\b(open|launch|start|show|run|chey\w*|chudali|chudu|vellandi|vellali|vellu|teeyyi)\b",
+            clow,
+        )
+    )
+    if has_app_action_cue and not re.search(
+        r"\b(brave|edge|youtube|instagram|gmail|google|folder|file|create|make|delete|remove)\b",
+        re.sub(r"\bfile\s+explorer\b", "", clow),
+    ):
+        candidate = re.sub(
+            r"\b(open|launch|start|show|run|cheyyava|cheyyandi|cheyyi|chey|chudali|chudu|vellandi|vellali|vellu|ki|loki|lopaliki|lo|teeyyi|please|the|my|app|application)\b",
+            " ",
+            cleaned,
+            flags=re.I,
+        )
+        candidate = re.sub(r"\s+", " ", candidate).strip(" .,'\"?!")
+        sys_entry = resolve_system_app(candidate)
+        if sys_entry is not None:
+            # Handle genuine ambiguity ONLY if user just worked with a project settings file and typed bare "open settings"
+            if (
+                sys_entry.canonical_id == "windows_settings"
+                and candidate.lower() == "settings"
+                and context.last_opened_item is not None
+                and "settings" in context.last_opened_item.name.lower()
+                and context.last_opened_item.kind == "file"
+            ):
+                proj_file = context.last_opened_item
+                context.set_pending_choices(
+                    [
+                        {"name": "Windows Settings", "kind": "system_app", "path": "windows_settings"},
+                        {"name": proj_file.name, "kind": "file", "path": proj_file.path},
+                    ],
+                    action="open",
+                )
+                return IntentParseResult(
+                    handled=True,
+                    action="clarify",
+                    language_style=lang_style,
+                    clarify_message=(
+                        f"Windows Settings open చేయాలా, JARVIS project '{proj_file.name}' file open చేయాలా?\n"
+                        f"1. Windows Settings\n2. {proj_file.name} ({proj_file.path})"
+                    ),
+                )
+
+            return IntentParseResult(
+                handled=True,
+                action="system_app_open",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Open {sys_entry.display_name}",
+                        tool="system_app_open",
+                        args={"canonical_id": sys_entry.canonical_id, "app_name": sys_entry.display_name},
+                    )
+                ],
+                entities={"canonical_id": sys_entry.canonical_id, "app_name": sys_entry.display_name},
+            )
+
+    # 1. Browser + Website / Search (session-aware: reuses active browser & active website context!)
     browser_match = re.search(r"\b(brave|edge|microsoft edge)\b", clow)
     browser_name = ""
     if browser_match:
         browser_name = "edge" if "edge" in browser_match.group(1) else "brave"
+    elif active_browser:
+        browser_name = active_browser
 
-    # Explicit search inside browser: "Brave lo X search cheyyi" / "search X in Brave"
-    if re.search(r"\b(search|find news|latest news|look up)\b", clow) and (
-        browser_name or re.search(r"\b(web|google|internet|online|news|ai news|movies|tutorials)\b", clow)
+    explicit_site = ""
+    for skey in ("youtube", "google", "github", "wikipedia", "amazon", "reddit", "stackoverflow", "bing"):
+        if re.search(rf"\b{re.escape(skey)}\b", clow) and re.search(r"\b(search|find|look\s+up|watch)\b", clow):
+            explicit_site = skey
+            break
+
+    is_web_search_cue = bool(re.search(r"\b(search|find news|latest news|look up|find another)\b", clow)) or (
+        bool(re.search(r"\bfind\b", clow))
+        and bool(browser_name or explicit_site or active_site)
+        and not re.search(r"\b(file|files|folder|folders|project|downloads|desktop|documents|pc|computer|slow)\b", clow)
+    )
+    if is_web_search_cue and (
+        browser_match
+        or explicit_site
+        or (active_site and active_browser)
+        or re.search(r"\b(web|google|internet|online|news|ai news|movies|tutorials|trailer|video)\b", clow)
     ):
-        # Exclude local file searches
         if not re.search(r"\b(file|files|folder|folders|project|downloads|desktop|documents)\b", clow):
-            q = re.sub(r"\b(brave|edge|microsoft edge|open chesi|open|cheyyi|chey|lo|in|on|search|for|please)\b", " ", clow)
+            q = re.sub(
+                r"\b(brave|edge|microsoft edge|youtube|google|github|wikipedia|open chesi|open|cheyyi|chey|lo|in|on|at|search|find another|find|look up|for|please|another|there|here)\b",
+                " ",
+                clow,
+            )
             q = re.sub(r"\s+", " ", q).strip(" .?!")
+            # For "find another trailer", preserve "trailer" as the topic
+            if not q and "trailer" in clow:
+                q = "trailer"
+            elif "another trailer" in clow and "trailer" not in q:
+                q = f"{q} trailer".strip()
             if q:
+                site_hint = explicit_site or ("" if not active_site else active_site)
+                used_b = browser_name or "brave"
+                target_label = site_hint.title() if site_hint else used_b.title()
                 return IntentParseResult(
                     handled=True,
                     action="browser_search",
                     language_style=lang_style,
                     steps=[
                         IntentStep(
-                            title=f"Search '{q}' in {(browser_name or 'Brave').title()}",
+                            title=f"Search '{q}' on {target_label}",
                             tool="browser_search",
-                            args={"query": q, "browser": browser_name or "brave", "summarize": True},
+                            args={
+                                "query": q,
+                                "browser": used_b,
+                                "site_hint": site_hint,
+                                "new_tab": new_tab_req,
+                                "summarize": True,
+                            },
                         )
                     ],
-                    entities={"query": q, "browser": browser_name or "brave"},
+                    entities={"query": q, "browser": used_b, "site_hint": site_hint},
                 )
 
-    # Opening a known website or URL in Brave / Edge: "Brave lo YouTube open cheyyi", "Open Instagram in Brave"
-    if re.search(r"\b(open|launch|visit|go to|start|chudu|teeyyi)\b", clow):
-        # Check URL first
+    # Opening a known website or URL in Brave / Edge: "Brave lo YouTube open cheyyi", "Open Brave and open YouTube", "Go to YouTube"
+    if re.search(r"\b(open|launch|visit|go to|navigate|start|chudu|teeyyi)\b", clow):
         m_url = re.search(r"(https?://[^\s]+|\b[a-z0-9-]+\.(?:com|org|in|net|io|dev|ai)\b[^\s]*)", clow)
         if m_url:
             url = m_url.group(1)
@@ -150,12 +720,11 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
                     IntentStep(
                         title=f"Open {url} in {(browser_name or 'Brave').title()}",
                         tool="browser_open",
-                        args={"browser": browser_name or "brave", "url": url},
+                        args={"browser": browser_name or "brave", "url": url, "new_tab": new_tab_req, "new_window": new_win_req},
                     )
                 ],
                 entities={"url": url, "browser": browser_name or "brave"},
             )
-        # Check known site keyword
         for site_key, site_url in KNOWN_WEBSITES.items():
             if re.search(rf"\b{re.escape(site_key)}\b", clow):
                 return IntentParseResult(
@@ -166,7 +735,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
                         IntentStep(
                             title=f"Open {site_key.title()} in {(browser_name or 'Brave').title()}",
                             tool="browser_open",
-                            args={"browser": browser_name or "brave", "url": site_url},
+                            args={"browser": browser_name or "brave", "url": site_url, "new_tab": new_tab_req, "new_window": new_win_req},
                         )
                     ],
                     entities={"site": site_key, "url": site_url, "browser": browser_name or "brave"},
@@ -190,7 +759,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
         invalid_names = {
             "create", "make", "new", "cheyyi", "chey", "cheyyandi", "pettu",
             "it", "that", "this", "idhi", "adhi", "inside", "folder", "directory",
-            "dir", "file", "named", "called", "name", "a", "an", "the", "oka",
+            "dir", "file", "text", "document", "named", "called", "name", "a", "an", "the", "oka",
             "lo", "on", "in", "into", "at", "desktop", "documents", "downloads",
             "pictures", "videos", "music",
         }
@@ -199,6 +768,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
         for pat in (
             r"\b(?:named|called|name)\s+['\"]?([a-zA-Z0-9_.\- ]{1,60}?)['\"]?(?:\s+(?:on|in|inside|into|at|lo)\b|$)",
             r"['\"]([a-zA-Z0-9_.\- ]{1,60})['\"]\s+(?:folder|file)\b",
+            r"(?:\b(?:desktop|documents|docs|downloads|pictures|videos|music|workspace|projects)\s+lo\s+|\b(?:on|in|inside|into|at)\s+(?:my\s+|the\s+)?(?:desktop|documents|docs|downloads|pictures|videos|music|workspace|projects)\s+)['\"]?([a-zA-Z0-9_.\- ]{1,60}?)['\"]?\s+(?:folder|directory|file)\s+(?:create|make)\b",
             r"\b([a-zA-Z0-9_.\-]{1,50})\s+(?:folder|directory|file)\s+(?:create|make)\b",
             r"\b(?:folder|directory|file)\s+(?:named|called)?\s*['\"]?([a-zA-Z0-9_.\-]{1,60})['\"]?",
         ):
@@ -212,7 +782,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
         if not name:
             # Fallback token extraction removing known keywords & location
             stripped = re.sub(
-                r"\b(create|make|new|a|an|the|oka|lo|on|in|inside|into|at|named|called|folder|directory|file|cheyyi|chey|cheyyandi|pettu|please|inside it|inside that|it|that|this)\b",
+                r"\b(create|make|new|a|an|the|oka|lo|on|in|inside|into|at|named|called|text file|text|document|folder|directory|file|cheyyi|chey|cheyyandi|pettu|please|inside it|inside that|it|that|this)\b",
                 " ",
                 cleaned_nopunct,
                 flags=re.I,
@@ -220,6 +790,10 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
             for loc in KNOWN_LOCATIONS:
                 stripped = re.sub(rf"\b{re.escape(loc)}\b", " ", stripped, flags=re.I)
             name = re.sub(r"\s+", " ", stripped).strip(" .,'\"")
+
+        if not name and target_kind == "file" and loc_explicit:
+            # Handle natural follow-up like "Create a text file inside it." when no explicit name given
+            name = "notes.txt"
 
         if name:
             if target_kind == "folder":
@@ -338,11 +912,11 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
             ],
         )
 
-    # 5. Open Item / Open Folder / Open File / Open App (using Context first!)
-    if re.search(r"^(?:open|launch|start|show)\b|\b(?:open\s+chey\w*|chupinchu)\b", clow):
+    # 5. Open Item / Open Folder / Open File / Open App (using Context + Explorer session first!)
+    if re.search(r"^(?:open|launch|start|show|go\s+to)\b|\b(?:open\s+chey\w*|chupinchu|chudali|vellandi|vellali)\b", clow):
         # Extract target after/before open keywords
         target = re.sub(
-            r"\b(open|launch|start|show|cheyyi|chey|chupinchu|please|the)\b",
+            r"\b(open|launch|start|show|go to|cheyyava|cheyyandi|cheyyi|chey|chupinchu|chudali|vellandi|vellali|ki|loki|please|another|new window|the)\b",
             " ",
             cleaned,
             flags=re.I,
@@ -351,7 +925,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
         expected_kind = "folder" if "folder" in clow else ("file" if "file" in clow else "auto")
         target_clean = _clean_entity_name(target) if expected_kind != "auto" else target
 
-        # Pronoun reference: "Open it", "Idhi open cheyyi", "Open the folder we just made"
+        # Pronoun reference: "Open it", "Open that file", "Idhi open cheyyi", "Open the folder we just made"
         if (
             not target_clean
             or target_clean.lower() in ("it", "that", "this", "idhi", "adhi", "previous one", "last one")
@@ -397,7 +971,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
                 entities={"target": it.path, "name": it.name, "kind": it.kind},
             )
 
-        # Known folder shortcut like "Open Desktop", "Open Downloads"
+        # Known folder shortcut like "Open Pictures", "Go to Downloads" (reuses active Explorer window!)
         if target_clean.lower() in KNOWN_LOCATIONS:
             return IntentParseResult(
                 handled=True,
@@ -405,15 +979,15 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
                 language_style=lang_style,
                 steps=[
                     IntentStep(
-                        title=f"Open {target_clean.title()} folder",
+                        title=f"Navigate Explorer to {target_clean.title()}",
                         tool="folder_open",
-                        args={"path": target_clean.lower()},
+                        args={"path": target_clean.lower(), "new_window": new_win_req},
                     )
                 ],
-                entities={"target": target_clean},
+                entities={"target": target_clean, "new_window": new_win_req},
             )
 
-        # If explicitly asking for a file or folder (e.g. "Open Hari folder") OR known app vs item
+        # If explicitly asking for a file or folder OR known app
         from automation.application_control import BUILTIN_APPS
         if target_clean.lower() in BUILTIN_APPS and expected_kind == "auto":
             return IntentParseResult(
@@ -424,7 +998,7 @@ def parse_structured_intent(user_text: str, context: ContextTracker) -> IntentPa
                     IntentStep(
                         title=f"Open application '{target_clean}'",
                         tool="app_open",
-                        args={"app_name": target_clean},
+                        args={"app_name": target_clean, "force_new": new_win_req},
                     )
                 ],
                 entities={"app_name": target_clean},

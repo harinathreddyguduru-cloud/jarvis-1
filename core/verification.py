@@ -107,6 +107,37 @@ def verify_process_running(process_names: list[str], pid: int | None = None) -> 
     )
 
 
+def verify_window_title_exists(title_hints: list[str]) -> VerificationResult:
+    if not title_hints:
+        return VerificationResult(
+            ok=False,
+            state=VerificationState.FAILED,
+            message="No window hints supplied.",
+            evidence={},
+        )
+    try:
+        from automation.windows_control import list_visible_windows
+
+        lowered = [h.lower() for h in title_hints]
+        for win in list_visible_windows():
+            t = win.title.lower()
+            if any(h in t for h in lowered):
+                return VerificationResult(
+                    ok=True,
+                    state=VerificationState.COMPLETED,
+                    message=f"Verified window '{win.title}' is open.",
+                    evidence={"window_title": win.title, "hwnd": win.hwnd},
+                )
+    except Exception:
+        pass
+    return VerificationResult(
+        ok=False,
+        state=VerificationState.FAILED,
+        message=f"No visible window matched {title_hints}.",
+        evidence={"expected_windows": title_hints},
+    )
+
+
 def verify_command_exit(returncode: int, stdout: str = "", stderr: str = "") -> VerificationResult:
     if returncode == 0:
         return VerificationResult(
