@@ -19,9 +19,10 @@ from automation.windows_control import list_visible_windows
 
 logger = logging.getLogger("jarvis.session")
 
-VALID_TURN_CLASSES = ("CONTINUE", "MODIFY_GOAL", "INTERRUPT", "CANCEL", "NEW_TASK", "CLARIFY")
+VALID_TURN_CLASSES = ("CHAT", "CONTINUE", "MODIFY_GOAL", "INTERRUPT", "CANCEL", "NEW_TASK", "CLARIFY")
 
 _RELATION_MAP = {
+    "CHAT": "chat",
     "CONTINUE": "continuation",
     "MODIFY_GOAL": "continuation",
     "INTERRUPT": "interrupt",
@@ -29,6 +30,99 @@ _RELATION_MAP = {
     "NEW_TASK": "new_task",
     "CLARIFY": "clarify",
 }
+
+_PURE_CHAT_GREETING_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hello|hey|hii+|heyy+|yo|hola|namaskaram|namaste|vanakkam|morning|evening|afternoon)"
+    r"|good\s+(?:morning|afternoon|evening|night)"
+    r"|(?:how\s+are\s+you|how\s+r\s+u|how\s+you\s+doing|how\s+is\s+it\s+going|what'?s\s+up|wassup)"
+    r"|(?:ela\s+unn(?:av|avu|aru)|bagunn(?:ava|ara)|em\s+chesthunn(?:av|aru)|em\s+sangathi|baagunnava)"
+    r"|(?:who\s+are\s+you|what\s+(?:is\s+your\s+name|can\s+you\s+do)|nee\s+peru\s+enti|nuvvu\s+evaru)"
+    r"|(?:thank(?:\s+you|\s*s)|dhanyavadalu|thanks\s+a\s+lot|thank\s+you\s+(?:so\s+much|bro|ra|andi))"
+    r"|(?:ok(?:ay)?|cool|nice|great|awesome|super|super\s+ra|good\s+job|well\s+done|got\s+it|bye|good\s*bye|see\s+you)"
+    r"|(?:tell\s+me\s+(?:a\s+)?joke|(?:oka\s+)?joke\s+chepp(?:u|andi))"
+    r"|(?:నమస్కారం|బాగున్నావా|బాగున్నారా|నీ\s+పేరు\s+ఏమిటి|ధన్యవాదాలు|ఏం\s+చేస్తున్నావు)"
+    r")(?:\s+(?:ra|andi|bro|sir|mate|today|now))*\s*[!.,?]*$",
+    re.I,
+)
+
+_CONCEPTUAL_QUESTION_RE = re.compile(
+    r"^(?:what\s+(?:is|are|was|were)|who\s+(?:is|are|was|were)|why\s+(?:is|are|do|does|did)"
+    r"|how\s+(?:does|do|did|is|to|many\s+(?:planets|states|days|hours|continents|bones|colors))"
+    r"|explain|define|describe|tell\s+me\s+about|can\s+you\s+explain|difference\s+between|meaning\s+of)\b"
+    r"|\b(?:ante\s+enti|ante\s+emiti|gurinchi\s+(?:cheppu|cheppandi|explain)|ela\s+work\s+avtundi|enduku\s+avtundi)\b"
+    r"|(?:అంటే\s+ఏమిటి|గురించి\s+చెప్పు|ఏమిటి\s*\?*)$",
+    re.I,
+)
+
+_ACTION_OR_SYSTEM_CUE_RE = re.compile(
+    r"\b(open|launch|start|close|kill|stop|cancel|abort|create|make|build|generate|write|"
+    r"delete|remove|trash|erase|rename|move|copy|search|find|locate|browse|visit|navigate|"
+    r"click|type|press|scroll|play|pause|resume|install|uninstall|enable|disable|toggle|"
+    r"turn\s+on|turn\s+off|switch|set|change|increase|decrease|optimize|speed\s+up|troubleshoot|"
+    r"diagnose|flush|scan|clean|organize|check|inspect|list|count|run|execute|test|fix|debug|"
+    r"export|summarize|remind|remember|save|capture|screenshot|focus|minimize|maximize|restore|"
+    r"snap|go\s+back|go\s+to|select|edit|modify|add|insert|append|"
+    r"teeseyyi|teeyyi|pettu|chudu|chudali|chupinchu|vellu|vellandi|vellali|rayi|"
+    r"penchu|thagginchu|aapu|modatidi|rendodi|mudodi|ekkada|enno|enni|tayaru|"
+    r"file|files|folder|folders|directory|dir|desktop|documents|downloads|pictures|photos|"
+    r"images|videos|music|explorer|brave|edge|chrome|browser|youtube|instagram|gmail|"
+    r"github|whatsapp|google|url|website|tab|window|windows|settings|control\s+panel|"
+    r"task\s+manager|device\s+manager|regedit|registry|terminal|powershell|cmd|notepad|"
+    r"calculator|bluetooth|wi-?fi|volume|brightness|battery|cpu|ram|gpu|vram|disk|"
+    r"storage|network|dns|firewall|defender|antivirus|service|services|process|processes|"
+    r"startup|driver|drivers|reminder|reminders|todo|task|tasks|pc|computer|laptop|screen|"
+    r"slide|powerpoint|vscode)\b"
+    r"|[A-Za-z]:\\"
+    r"|\b[a-zA-Z0-9_\-]+\.(?:py|txt|json|pdf|docx?|xlsx?|pptx?|png|jpe?g|webp|mp4|mkv|zip|exe|bat|ps1|md|csv)\b",
+    re.I,
+)
+
+_LOCAL_OR_IMPERATIVE_IN_QUESTION_RE = re.compile(
+    r"\b(my|na|naa|nenu|ivala|repu|this\s+pc|this\s+computer|this\s+folder|that\s+folder|that\s+file|"
+    r"the\s+folder|the\s+file|current|running|installed|pending|desktop|documents|downloads|pictures|"
+    r"photos|images|videos|files|folders|battery|cpu|ram|gpu|vram|disk|volume|brightness|bluetooth|wi-?fi|"
+    r"firewall|defender|services|processes|reminders|open|launch|create|make|delete|remove|count|list|"
+    r"how\s+many\s+(?:images|photos|pictures|files|folders|videos|items)|enno|enni|search\s+(?:on|in)|"
+    r"brave|edge|youtube|explorer)\b"
+    r"|[A-Za-z]:\\"
+    r"|\b[a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6}\b",
+    re.I,
+)
+
+
+def is_conversational_turn(user_text: str) -> bool:
+    """
+    Return True ONLY when the utterance is purely conversational (greeting, small talk,
+    acknowledgement, or general knowledge question) requiring zero computer/file/app tools.
+    """
+    raw = (user_text or "").strip()
+    if not raw:
+        return True
+    cleaned = re.sub(r"^\s*(?:(?:hey|ok|hi|hello)\s+)?jarvis\s*[,.:;\-]?\s*", "", raw, flags=re.I).strip()
+    if not cleaned:
+        return True
+    cleaned_no_name = re.sub(r"\bjarvis\b", "", cleaned, flags=re.I)
+    cleaned_no_name = re.sub(r"\s+", " ", cleaned_no_name).strip(" ,.:;!?-")
+    if not cleaned_no_name:
+        return True
+
+    if _PURE_CHAT_GREETING_RE.match(cleaned_no_name) or _PURE_CHAT_GREETING_RE.match(cleaned):
+        return True
+
+    if _CONCEPTUAL_QUESTION_RE.search(cleaned_no_name) and not _LOCAL_OR_IMPERATIVE_IN_QUESTION_RE.search(cleaned_no_name):
+        return True
+
+    # General short conversational chat with zero computer/action cues (and not a pending/pronoun command)
+    if (
+        not _ACTION_OR_SYSTEM_CUE_RE.search(cleaned_no_name)
+        and not CONTINUATION_CUES_RE.search(cleaned_no_name)
+        and not re.search(r"\b(it|that|this|idhi|adhi|daani|daanini)\b", cleaned_no_name, re.I)
+        and len(cleaned_no_name.split()) <= 10
+    ):
+        return True
+
+    return False
 
 CONTINUATION_CUES_RE = re.compile(
     r"\b(it|this|that|these|those|the\s+first\s+one|first\s+(?:one|video|result|link|item|file)|"
@@ -298,6 +392,18 @@ class ContinuousSessionEngine:
                 reason="User selected one of the pending choices.",
             )
 
+        # 2b. Pure conversational chat / greeting / general knowledge query -> zero tools!
+        if is_conversational_turn(user_text):
+            return TurnClassification(
+                relation="chat",
+                classification="CHAT",
+                updated_goal="",
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Pure conversation or general knowledge query requiring no computer tools.",
+            )
+
         # 3. Direct contextual / pronoun / active-app navigation cues (fast deterministic continuity)
         if CONTINUATION_CUES_RE.search(low):
             return TurnClassification(
@@ -405,9 +511,9 @@ class ContinuousSessionEngine:
 
         if re.search(r"^(?:hi|hello|hey|namaskaram|good\s+(?:morning|evening)|how\s+are\s+you|who\s+are\s+you)\b", low):
             return TurnClassification(
-                relation="new_task",
-                classification="NEW_TASK",
-                updated_goal=user_text.strip(),
+                relation="chat",
+                classification="CHAT",
+                updated_goal="",
                 active_app=active_app,
                 active_site=active_site,
                 active_folder=active_folder,

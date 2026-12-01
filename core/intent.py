@@ -103,15 +103,32 @@ def parse_structured_intent(
     user_text: str,
     context: ContextTracker,
     session=None,
+    working_memory=None,
 ) -> IntentParseResult:
     """
     Context-aware NLU & session-continuity resolver for English & Andhra Telugu-English commands.
-    Inspects active session state (Browser/Explorer/Workflow/ContextTracker) before routing tools.
+    Inspects active session state (Browser/Explorer/Workflow/ContextTracker/WorkingMemory) before routing tools.
     Falls back (`handled=False`) to the local Ollama planner for complex/open-ended queries.
     """
     raw = user_text.strip()
     low = raw.lower()
     lang_style = detect_language_style(raw)
+
+    from core.session_engine import is_conversational_turn
+
+    if is_conversational_turn(raw):
+        return IntentParseResult(handled=False, action="chat", language_style=lang_style)
+
+    def _resolve_ctx_or_wm(ref_target: str, expected_kind: str = "auto") -> tuple[str, str, str] | None:
+        if context is not None:
+            hit = context.resolve_reference(ref_target, expected_kind=expected_kind)
+            if hit is not None:
+                return hit.path, hit.name, hit.kind
+        if working_memory is not None:
+            wm_hit = working_memory.resolve_artifact_reference(ref_target, expected_kind=expected_kind)
+            if wm_hit and wm_hit.get("path"):
+                return str(wm_hit["path"]), str(wm_hit.get("name", "")), str(wm_hit.get("kind", expected_kind or "file"))
+        return None
 
     # Strip leading wake word "Hey Jarvis," / "Jarvis," if present
     cleaned = re.sub(r"^\s*(?:(?:hey|ok|hi|hello)\s+)?jarvis\s*[,.:;\-]?\s*", "", raw, flags=re.I).strip()
@@ -364,20 +381,21 @@ def parse_structured_intent(
 
     # 0e. Context-aware follow-ups: "Edit it" / Settings section ("System section open chey")
     if re.search(r"^\s*(?:edit|modify)\s+(?:it|that|this|idhi|adhi)\s*[.!?]*$", clow):
-        resolved = context.resolve_reference("it", expected_kind="file")
+        resolved = _resolve_ctx_or_wm("it", expected_kind="file")
         if resolved:
+            r_path, r_name, _ = resolved
             return IntentParseResult(
                 handled=True,
                 action="open_item",
                 language_style=lang_style,
                 steps=[
                     IntentStep(
-                        title=f"Open '{resolved.name}' for editing",
+                        title=f"Open '{r_name}' for editing",
                         tool="open_item",
-                        args={"target": resolved.path, "kind": "file"},
+                        args={"target": r_path, "kind": "file"},
                     )
                 ],
-                entities={"target": resolved.path, "name": resolved.name, "kind": "file"},
+                entities={"target": r_path, "name": r_name, "kind": "file"},
             )
 
     # 0d5. Direct Windows System Control & Diagnostics (changes state directly instead of only opening Settings!)
@@ -485,7 +503,10 @@ def parse_structured_intent(
             )
 
     # Dark Mode / Light Mode / Night Light / Power Plan / DND
-    if re.search(r"\b(dark\s+mode|light\s+mode|dark\s+theme|light\s+theme)\b", clow):
+    if re.search(r"\b(dark\s+mode|light\s+mode|dark\s+theme|light\s+theme)\b", clow) and (
+        re.search(r"\b(enable|disable|turn|switch|set|use|on|off|chey\w*|pettu)\b", clow)
+        or not re.search(r"^(?:what|why|how|explain|define|tell\s+me)\b", clow)
+    ):
         on = "dark" in clow
         return IntentParseResult(
             handled=True,
@@ -594,10 +615,10 @@ def parse_structured_intent(
             )
 
     # 0f. Explicit Windows System Application Match (English + Telugu + Roman Telugu)
-    # Recognize "Settings open chey", "Settings ki vellandi", "Task manager chudali", "Windows settings loki vellali", "Control Panel open cheyyava?"
+    # Recognize "Settings open chey", "Open File Explorer", "Open a new File Explorer window", etc.
     has_app_action_cue = bool(
         re.search(
-            r"\b(open|launch|start|show|run|chey\w*|chudali|chudu|vellandi|vellali|vellu|teeyyi)\b",
+            r"\b(open|launch|start|show|run|bring\s+up|chey\w*|chudali|chudu|vellandi|vellali|vellu|teeyyi)\b",
             clow,
         )
     )
@@ -606,7 +627,7 @@ def parse_structured_intent(
         re.sub(r"\bfile\s+explorer\b", "", clow),
     ):
         candidate = re.sub(
-            r"\b(open|launch|start|show|run|cheyyava|cheyyandi|cheyyi|chey|chudali|chudu|vellandi|vellali|vellu|ki|loki|lopaliki|lo|teeyyi|please|the|my|app|application)\b",
+            r"\b(open|launch|start|show|run|bring\s+up|cheyyava|cheyyandi|cheyyi|chey|chudali|chudu|vellandi|vellali|vellu|ki|loki|lopaliki|lo|teeyyi|please|a|an|the|my|new|another|window|app|application|for|me)\b",
             " ",
             cleaned,
             flags=re.I,
@@ -750,9 +771,16 @@ def parse_structured_intent(
                 )
 
     # 2. Create Folder vs Create File (must never confuse file and folder!)
-    is_create = bool(re.search(r"\b(create|make|new|tayaru\s*chey\w*|create\s*chey\w*)\b", clow))
+    clow_no_explorer = re.sub(r"\bfile\s+explorer\b", "", clow)
+    is_explicit_create = bool(re.search(r"\b(create|make|tayaru\s*chey\w*|create\s*chey\w*)\b", clow))
+    is_new_only = (
+        bool(re.search(r"\bnew\b", clow))
+        and not re.search(r"^(?:open|launch|start|show|go\s+to)\b", clow)
+        and not re.search(r"\b(window|tab)\b", clow)
+    )
+    is_create = is_explicit_create or is_new_only
     has_folder_word = bool(re.search(r"\b(folder|directory|dir)\b", clow))
-    has_file_word = bool(re.search(r"\b(file|document|text file|note)\b", clow))
+    has_file_word = bool(re.search(r"\b(file|document|text file|note)\b", clow_no_explorer))
 
     # Do not hijack coding project creation requests
     is_coding_project = bool(
@@ -835,37 +863,40 @@ def parse_structured_intent(
                 entities={"name": name, "location": location, "location_explicit": loc_explicit},
             )
 
-    # 3. Delete / Remove item (ALWAYS requires confirmation; resolve context for pronouns/names)
+    # 3. Delete / Remove item (ALWAYS requires confirmation; resolve context + WorkingMemory)
     if re.search(r"\b(delete|remove|trash|erase|teeseyyi|teeyyi)\b", clow) and not re.search(
         r"\b(identify|scan|unnecessary|check|find)\b", clow
     ):
         target = re.sub(
-            r"\b(delete|remove|trash|erase|teeseyyi|teeyyi|cheyyi|chey|cheyyandi|the|that|this|folder|file|please)\b",
+            r"\b(delete|remove|trash|erase|teeseyyi|teeyyi|cheyyi|chey|cheyyandi|the|that|this|last|recent|latest|previous|folder|file|please)\b",
             " ",
             cleaned,
             flags=re.I,
         )
         target = re.sub(r"\s+", " ", target).strip(" .,'\"")
         expected_kind = "folder" if "folder" in clow else ("file" if "file" in clow else "auto")
-        if not target and re.search(r"\b(it|that|this|idhi|adhi)\b", clow):
-            target = "it"
-        if target:
-            resolved = context.resolve_reference(target, expected_kind=expected_kind)
+        is_generic_ref = not target and bool(
+            re.search(r"\b(it|that|this|idhi|adhi|daani|daanini|last|recent|latest|previous|that\s+file|that\s+folder|the\s+file|the\s+folder)\b", clow)
+        )
+        lookup_ref = target if target else ("it" if is_generic_ref else "")
+        if lookup_ref:
+            resolved = _resolve_ctx_or_wm(lookup_ref, expected_kind=expected_kind)
             if resolved:
+                r_path, r_name, r_kind = resolved
                 return IntentParseResult(
                     handled=True,
                     action="delete_item",
                     language_style=lang_style,
                     steps=[
                         IntentStep(
-                            title=f"Move '{resolved.name}' to Recycle Bin",
+                            title=f"Move '{r_name}' to Recycle Bin",
                             tool="delete_item",
-                            args={"target": resolved.path, "kind": resolved.kind},
+                            args={"target": r_path, "kind": r_kind},
                         )
                     ],
-                    entities={"target": resolved.path, "name": resolved.name, "kind": resolved.kind},
+                    entities={"target": r_path, "name": r_name, "kind": r_kind},
                 )
-            if target.lower() in ("it", "that", "this", "idhi", "adhi"):
+            if is_generic_ref or lookup_ref.lower() in ("it", "that", "this", "idhi", "adhi"):
                 return IntentParseResult(
                     handled=True,
                     action="clarify",
@@ -878,12 +909,12 @@ def parse_structured_intent(
                 language_style=lang_style,
                 steps=[
                     IntentStep(
-                        title=f"Locate and delete '{target}'",
+                        title=f"Locate and delete '{lookup_ref}'",
                         tool="delete_item",
-                        args={"target": target, "kind": expected_kind},
+                        args={"target": lookup_ref, "kind": expected_kind},
                     )
                 ],
-                entities={"target": target, "kind": expected_kind},
+                entities={"target": lookup_ref, "kind": expected_kind},
             )
 
     # 4. Rename / Move / Copy with context ("rename it to X", "move it to Documents")
@@ -923,8 +954,86 @@ def parse_structured_intent(
             ],
         )
 
-    # 5. Open Item / Open Folder / Open File / Open App (using Context + Explorer session first!)
-    if re.search(r"^(?:open|launch|start|show|go\s+to)\b|\b(?:open\s+chey\w*|chupinchu|chudali|vellandi|vellali)\b", clow):
+    # 4b. Reliable Folder Inspection / File & Image Counting (recursive or non-recursive + WorkingMemory folder resolution)
+    is_folder_inspect_cue = bool(
+        re.search(r"\b(how\s+many|count|enni|enno|list|show|check|inspect|what(?:'s|\s+is|\s+are)?\s+(?:inside|in))\b", clow)
+        and (
+            re.search(r"\b(images?|photos?|pics?|pictures|files?|folders?|subfolders?|videos?|documents?)\b", clow)
+            or re.search(r"\b(that\s+folder|this\s+folder|the\s+folder|current\s+folder|that\s+directory|inside\s+it|in\s+it|in\s+there)\b", clow)
+            or bool(re.search(r"[a-zA-Z]:\\", cleaned))
+        )
+        and not re.search(r"\b(cleanup|unnecessary|duplicate|reminder|service|process|battery|defender|firewall|driver)\b", clow)
+    )
+    if is_folder_inspect_cue:
+        recursive = not bool(
+            re.search(r"\b(non[\s\-]?recursiv\w*|only\s+top|top[\s\-]?level|directly\s+in|without\s+subfolders?)\b", clow)
+        )
+        # Extract folder path: quoted Windows path -> unquoted Windows path -> known location -> WorkingMemory/Context folder
+        folder_arg = ""
+        m_quoted = re.search(r"['\"]([a-zA-Z]:\\[^'\"]+)['\"]", cleaned)
+        m_unquoted = re.search(r"([a-zA-Z]:\\[^\s'\"?!,;]+)", cleaned)
+        text_for_cat = cleaned.lower()
+        if m_quoted:
+            folder_arg = m_quoted.group(1).strip()
+            text_for_cat = text_for_cat.replace(m_quoted.group(0).lower(), " ")
+        elif m_unquoted:
+            folder_arg = m_unquoted.group(1).rstrip(".,?!;:")
+            text_for_cat = text_for_cat.replace(m_unquoted.group(1).lower(), " ")
+        else:
+            loc, loc_exp = _extract_location(cleaned)
+            if loc == "current" or (
+                not loc and re.search(r"\b(that\s+folder|this\s+folder|the\s+folder|current\s+folder|that\s+directory|inside\s+it|in\s+it|in\s+there)\b", clow)
+            ):
+                resolved_dir = _resolve_ctx_or_wm("that folder", expected_kind="folder")
+                if resolved_dir:
+                    folder_arg = resolved_dir[0]
+            elif loc:
+                folder_arg = loc
+                text_for_cat = re.sub(rf"\b(?:in|inside|on|under|from|at)\s+(?:my\s+|the\s+)?{re.escape(loc)}\b", " ", text_for_cat)
+                text_for_cat = re.sub(rf"\b{re.escape(loc)}\s+lo\b", " ", text_for_cat)
+            else:
+                # Bare known folder name ("Check Pictures", "Inspect Downloads")
+                for known_loc in KNOWN_LOCATIONS:
+                    if re.search(rf"\b{re.escape(known_loc)}\b", clow):
+                        folder_arg = known_loc
+                        text_for_cat = re.sub(rf"\b{re.escape(known_loc)}\b", " ", text_for_cat)
+                        break
+
+        category = ""
+        if re.search(r"\b(images?|photos?|pics?|pictures)\b", text_for_cat):
+            category = "images"
+        elif re.search(r"\b(videos?|movies?)\b", text_for_cat):
+            category = "videos"
+        elif re.search(r"\b(audio|songs?|music)\b", text_for_cat):
+            category = "audio"
+        elif re.search(r"\b(documents?|docs?|pdfs?)\b", text_for_cat):
+            category = "documents"
+
+        if folder_arg or category:
+            return IntentParseResult(
+                handled=True,
+                action="folder_inspect",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Inspect {category or 'files'} in '{folder_arg or 'current folder'}'",
+                        tool="folder_inspect",
+                        args={"folder": folder_arg, "category": category, "recursive": recursive},
+                    )
+                ],
+                entities={"folder": folder_arg, "category": category, "recursive": recursive},
+            )
+
+    # 5. Open Item / Open Folder / Open File / Open App (using Context + WorkingMemory + Explorer session first!)
+    is_open_cmd = bool(
+        re.search(r"^(?:open|launch|start|show|go\s+to)\b|\b(?:open\s+chey\w*|chupinchu|chudali|vellandi|vellali)\b", clow)
+    )
+    if is_open_cmd and not (
+        clow.startswith("show")
+        and re.search(r"\b(how|why|what|joke|story|example|explain|meaning)\b", clow)
+        and "file" not in clow
+        and "folder" not in clow
+    ):
         # Extract target after/before open keywords
         target = re.sub(
             r"\b(open|launch|start|show|go to|cheyyava|cheyyandi|cheyyi|chey|chupinchu|chudali|vellandi|vellali|ki|loki|please|another|new window|the)\b",
@@ -936,26 +1045,27 @@ def parse_structured_intent(
         expected_kind = "folder" if "folder" in clow else ("file" if "file" in clow else "auto")
         target_clean = _clean_entity_name(target) if expected_kind != "auto" else target
 
-        # Pronoun reference: "Open it", "Open that file", "Idhi open cheyyi", "Open the folder we just made"
+        # Pronoun / recent reference: "Open it", "Open that file", "Idhi open cheyyi", "Open the folder we just made"
         if (
             not target_clean
-            or target_clean.lower() in ("it", "that", "this", "idhi", "adhi", "previous one", "last one")
-            or any(p in clow for p in ("just created", "just made", "i created", "we created", "previous one"))
+            or target_clean.lower() in ("it", "that", "this", "idhi", "adhi", "previous one", "last one", "last file", "recent file", "last folder", "recent folder")
+            or any(p in clow for p in ("just created", "just made", "i created", "we created", "previous one", "that file", "that folder"))
         ):
-            resolved = context.resolve_reference("it", expected_kind=expected_kind)
+            resolved = _resolve_ctx_or_wm("it", expected_kind=expected_kind)
             if resolved:
+                r_path, r_name, r_kind = resolved
                 return IntentParseResult(
                     handled=True,
                     action="open_item",
                     language_style=lang_style,
                     steps=[
                         IntentStep(
-                            title=f"Open {resolved.kind} '{resolved.name}'",
+                            title=f"Open {r_kind} '{r_name}'",
                             tool="open_item",
-                            args={"target": resolved.path, "kind": resolved.kind},
+                            args={"target": r_path, "kind": r_kind},
                         )
                     ],
-                    entities={"target": resolved.path, "name": resolved.name, "kind": resolved.kind},
+                    entities={"target": r_path, "name": r_name, "kind": r_kind},
                 )
             return IntentParseResult(
                 handled=True,
@@ -964,7 +1074,7 @@ def parse_structured_intent(
                 clarify_message="Ee file or folder open cheyyalo exact name cheppagalara?",
             )
 
-        # Check recent ContextTracker items FIRST (e.g., "Open Hari", "Open Projects", "Open Notes")
+        # Check recent ContextTracker items & WorkingMemory FIRST (e.g., "Open Hari", "Open Projects", "Open Notes")
         ctx_matches = context.find_by_name(target_clean, expected_kind=expected_kind)
         if len(ctx_matches) == 1:
             it = ctx_matches[0]
@@ -981,6 +1091,25 @@ def parse_structured_intent(
                 ],
                 entities={"target": it.path, "name": it.name, "kind": it.kind},
             )
+        if working_memory is not None:
+            wm_named = working_memory.resolve_artifact_reference(target_clean, expected_kind=expected_kind)
+            if wm_named and wm_named.get("path"):
+                w_path = str(wm_named["path"])
+                w_name = str(wm_named.get("name", ""))
+                w_kind = str(wm_named.get("kind", "file"))
+                return IntentParseResult(
+                    handled=True,
+                    action="open_item",
+                    language_style=lang_style,
+                    steps=[
+                        IntentStep(
+                            title=f"Open {w_kind} '{w_name}'",
+                            tool="open_item",
+                            args={"target": w_path, "kind": w_kind},
+                        )
+                    ],
+                    entities={"target": w_path, "name": w_name, "kind": w_kind},
+                )
 
         # Known folder shortcut like "Open Pictures", "Go to Downloads" (reuses active Explorer window!)
         if target_clean.lower() in KNOWN_LOCATIONS:
@@ -996,6 +1125,23 @@ def parse_structured_intent(
                     )
                 ],
                 entities={"target": target_clean, "new_window": new_win_req},
+            )
+
+        # Registered Windows system utility (e.g. "File Explorer", "explorer")
+        sys_fallback = resolve_system_app(target_clean) if expected_kind == "auto" else None
+        if sys_fallback is not None:
+            return IntentParseResult(
+                handled=True,
+                action="system_app_open",
+                language_style=lang_style,
+                steps=[
+                    IntentStep(
+                        title=f"Open {sys_fallback.display_name}",
+                        tool="system_app_open",
+                        args={"canonical_id": sys_fallback.canonical_id, "app_name": sys_fallback.display_name},
+                    )
+                ],
+                entities={"canonical_id": sys_fallback.canonical_id, "app_name": sys_fallback.display_name},
             )
 
         # If explicitly asking for a file or folder OR known app

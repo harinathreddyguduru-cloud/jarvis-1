@@ -54,6 +54,7 @@ class ToolRouter:
         coding_agent: AutonomousCodingAgent,
         context: ContextTracker | None = None,
         tool_registry: ToolRegistry | None = None,
+        working_memory: Any = None,
     ) -> None:
         self.settings = settings
         self.permissions = permissions
@@ -66,6 +67,7 @@ class ToolRouter:
         self.coding_agent = coding_agent
         self.context = context
         self.registry = tool_registry or ToolRegistry()
+        self.working_memory = working_memory
         self.uia = UIAutomationController()
         self.win_api = WinApiController(uia_controller=self.uia)
         self.sys_admin = SystemAdminAgent(self.settings, self.permissions)
@@ -205,6 +207,26 @@ class ToolRouter:
         location = str(args.get("location", ""))
         content = str(args.get("content", ""))
         overwrite = bool(args.get("overwrite", False))
+
+        # Guard: never allow "open File Explorer" style goals to accidentally create explorer.txt
+        low_name = name.strip().lower()
+        active_goal = str(getattr(getattr(self.working_memory, "state", None), "active_goal", "") or "").lower()
+        if (
+            low_name in ("explorer", "file explorer", "windows explorer")
+            and "." not in low_name
+            and active_goal
+            and any(w in active_goal for w in ("open", "launch", "start"))
+            and not any(w in active_goal for w in ("create file", "make file", "new text file", "explorer.txt"))
+        ):
+            return ToolResult(
+                ok=False,
+                summary=(
+                    "Blocked creating 'explorer.txt' because the user wants to open File Explorer. "
+                    "Use system_app_open(canonical_id='file_explorer', app_name='File Explorer') instead."
+                ),
+                verification="Blocked misrouted system app file creation.",
+            )
+
         cur_dir = self.context.current_directory if self.context else None
         res = self.file_manager.create_file(
             name=name, location=location, current_dir=cur_dir, content=content, overwrite=overwrite
@@ -236,11 +258,16 @@ class ToolRouter:
             if kind == "auto" or (kind == "folder" and direct.is_dir()) or (kind == "file" and direct.is_file()):
                 return direct.resolve(), []
 
-        # 2. ContextTracker (pronouns or recently created/opened items)
+        # 2. ContextTracker & WorkingMemoryManager (pronouns or recently created/opened/listed items)
         if self.context:
             ctx_hit = self.context.resolve_reference(t, expected_kind=kind)
             if ctx_hit and Path(ctx_hit.path).exists():
                 return Path(ctx_hit.path).resolve(), []
+
+        if self.working_memory is not None:
+            wm_hit = self.working_memory.resolve_artifact_reference(t, expected_kind=kind)
+            if wm_hit and wm_hit.get("path") and Path(str(wm_hit["path"])).exists():
+                return Path(str(wm_hit["path"])).resolve(), []
 
         # 2b. Semantic & ordinal role hints inside Explorer selection or active directory
         # ("the image", "the first image", "second file", "the main file", direct child match)
@@ -384,8 +411,24 @@ class ToolRouter:
                 verification=res.message,
             )
 
-        # Fallback: maybe it's an installed Windows application (when kind == "auto")
+        # Fallback: maybe it's a registered Windows system app or installed app (when kind == "auto")
         if kind == "auto" and raw_target:
+            from automation.system_apps import resolve_system_app
+
+            sys_entry = resolve_system_app(raw_target)
+            if sys_entry is not None:
+                sys_res = self.apps.open_system_app(sys_entry)
+                if sys_res.ok and self.context:
+                    self.context.record_item(
+                        sys_entry.canonical_id, "app", sys_res.target or sys_entry.target, "opened", location_label="system_app"
+                    )
+                return ToolResult(
+                    ok=sys_res.ok,
+                    summary=sys_res.message,
+                    data={"name": sys_entry.display_name, "kind": "app", "canonical_id": sys_entry.canonical_id, "path": sys_res.target or sys_entry.target},
+                    verification=sys_res.message,
+                )
+
             app_res = self.apps.open_application(raw_target)
             if app_res.ok:
                 if self.context:
@@ -580,11 +623,18 @@ class ToolRouter:
         )
 
     def _tool_file_search(self, args: dict[str, Any], _) -> ToolResult:
-        matches = self.file_search.search(
-            query=str(args.get("query", "")),
-            folder=str(args.get("folder", "")),
-            extension=str(args.get("extension", "")),
-        )
+        search_kwargs: dict[str, Any] = {
+            "query": str(args.get("query", "")),
+            "folder": str(args.get("folder", "")),
+            "extension": str(args.get("extension", "")),
+        }
+        cat = str(args.get("category", "")).strip()
+        if cat:
+            search_kwargs["category"] = cat
+        if "recursive" in args:
+            rec_val = args.get("recursive")
+            search_kwargs["recursive"] = bool(rec_val is True or str(rec_val).lower() in ("true", "1", "yes"))
+        matches = self.file_search.search(**search_kwargs)
         if not matches:
             return ToolResult(ok=True, summary="No matching files found in permitted folders.", data=[])
         if self.context:
@@ -599,6 +649,79 @@ class ToolRouter:
             summary=f"Found {len(matches)} match(es):\n" + "\n".join(lines),
             data=matches,
             verification=f"Scanned permitted directories; {len(matches)} verified path(s).",
+        )
+
+    def _tool_folder_inspect(self, args: dict[str, Any], _) -> ToolResult:
+        raw_folder = str(args.get("folder", "")).strip()
+        category = str(args.get("category", "")).strip()
+        extension = str(args.get("extension", "")).strip()
+        query = str(args.get("query", "")).strip()
+        rec_raw = args.get("recursive", True)
+        recursive = bool(rec_raw is True or str(rec_raw).lower() in ("true", "1", "yes", ""))
+
+        # Resolve contextual folder references ("that folder", "it", "current") before inspection
+        low_f = raw_folder.lower().strip(" .,'\"")
+        if not low_f or low_f in ("it", "that", "this", "that folder", "the folder", "this folder", "there", "current", "current folder", "last folder"):
+            if self.working_memory is not None:
+                wm_hit = self.working_memory.resolve_artifact_reference(raw_folder or "that folder", expected_kind="folder")
+                if wm_hit and wm_hit.get("path"):
+                    raw_folder = str(wm_hit["path"])
+            if (not raw_folder or raw_folder.lower() in ("it", "that", "that folder", "the folder")) and self.context:
+                ctx_hit = self.context.resolve_reference(raw_folder or "it", expected_kind="folder")
+                if ctx_hit and ctx_hit.path:
+                    raw_folder = ctx_hit.path
+
+        cur_dir = self.context.current_directory if self.context else None
+        res = self.file_search.inspect_directory(
+            folder=raw_folder,
+            category=category,
+            extension=extension,
+            query=query,
+            recursive=recursive,
+            current_dir=cur_dir,
+        )
+        if not res.ok:
+            return ToolResult(ok=False, summary=res.error or f"Could not inspect folder '{raw_folder}'.")
+
+        listed_paths = [m.path for m in res.matching_files[:25]]
+        if self.context:
+            fp = Path(res.folder)
+            self.context.record_item(fp.name or res.folder, "folder", res.folder, "opened", location_label=fp.parent.name)
+            if listed_paths:
+                self.context.record_search_results([{"name": m.name, "path": m.path} for m in res.matching_files[:15]])
+
+        mode_lbl = "recursive" if res.recursive else "non-recursive"
+        cat_lbl = category or ("all" if not extension else extension)
+        ext_bits = ", ".join(f"{ext}: {cnt}" for ext, cnt in list(res.by_extension.items())[:8])
+        lines = [
+            f"Folder: {res.folder}",
+            f"Mode: {mode_lbl} | Filter: {cat_lbl}",
+            f"Total matching files: {res.total_count}" + (f" | Subfolders: {res.folder_count}" if not category and not extension else ""),
+        ]
+        if ext_bits:
+            lines.append(f"By extension: {ext_bits}")
+        if res.matching_files:
+            lines.append("Files:")
+            for idx, fm in enumerate(res.matching_files[:20], 1):
+                lines.append(f"  {idx}. {fm.name} ({fm.size_human}) -> {fm.path}")
+        if res.matching_folders and not category and not extension:
+            lines.append("Subfolders:")
+            for idx, dm in enumerate(res.matching_folders[:10], 1):
+                lines.append(f"  {idx}. [DIR] {dm.name} -> {dm.path}")
+
+        return ToolResult(
+            ok=True,
+            summary="\n".join(lines),
+            data={
+                "folder": res.folder,
+                "recursive": res.recursive,
+                "category": cat_lbl,
+                "total_count": res.total_count,
+                "folder_count": res.folder_count,
+                "by_extension": res.by_extension,
+                "paths": listed_paths,
+            },
+            verification=f"Inspected {res.folder} ({mode_lbl}); verified {res.total_count} matching file(s).",
         )
 
     def _tool_file_analyze_cleanup(self, args: dict[str, Any], _) -> ToolResult:

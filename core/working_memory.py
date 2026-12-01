@@ -4,14 +4,32 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from core.context_budget import clip_text
 from memory.database import Database
 
 logger = logging.getLogger("jarvis.working_memory")
+
+_GENERIC_FOLLOWUP_REFS = {
+    "", "it", "that", "this", "there", "here", "idhi", "adhi", "daani", "daanini",
+    "dani", "danini", "the file", "that file", "this file", "last file", "recent file",
+    "latest file", "created file", "opened file", "listed file", "the folder", "that folder",
+    "this folder", "last folder", "recent folder", "current folder", "that directory",
+    "the directory", "previous one", "last one", "just created", "we just made", "i created",
+}
+
+
+def _norm_path_key(path_str: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(path_str))
+    except Exception:
+        return path_str.strip().lower()
 
 
 @dataclass
@@ -29,6 +47,9 @@ class WorkingMemoryState:
     current_window: str = ""
     browser_context: dict[str, Any] = field(default_factory=dict)
     filesystem_context: dict[str, Any] = field(default_factory=dict)
+    recent_files: list[dict[str, Any]] = field(default_factory=list)
+    recent_folders: list[dict[str, Any]] = field(default_factory=list)
+    recent_windows: list[dict[str, Any]] = field(default_factory=list)
     recent_observations: list[str] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -93,6 +114,9 @@ class WorkingMemoryManager:
         prev_fs = dict(self.state.filesystem_context) if preserve_env else {}
         prev_app = self.state.current_app if preserve_env else ""
         prev_win = self.state.current_window if preserve_env else ""
+        prev_files = list(self.state.recent_files) if preserve_env else []
+        prev_folders = list(self.state.recent_folders) if preserve_env else []
+        prev_windows = list(self.state.recent_windows) if preserve_env else []
         self.state = WorkingMemoryState(
             task_id=task_id,
             active_goal=user_request.strip(),
@@ -103,6 +127,9 @@ class WorkingMemoryManager:
             current_window=prev_win,
             browser_context=prev_browser,
             filesystem_context=prev_fs,
+            recent_files=prev_files,
+            recent_folders=prev_folders,
+            recent_windows=prev_windows,
         )
         self.save()
         return self.state
@@ -126,16 +153,232 @@ class WorkingMemoryManager:
         self.save()
         return self.state
 
+    def record_file_artifact(
+        self,
+        path: str,
+        action: str = "opened",
+        name: str = "",
+        persist: bool = True,
+    ) -> None:
+        raw = str(path or "").strip()
+        if not raw:
+            return
+        p = Path(raw)
+        norm = _norm_path_key(str(p))
+        ts = datetime.now().isoformat(timespec="microseconds")
+        entry = {
+            "path": str(p),
+            "name": name or p.name,
+            "parent": str(p.parent),
+            "action": action,
+            "timestamp": ts,
+            "deleted": action == "deleted",
+        }
+        self.state.recent_files = [
+            it for it in self.state.recent_files if _norm_path_key(str(it.get("path", ""))) != norm
+        ]
+        self.state.recent_files.insert(0, entry)
+        self.state.recent_files = self.state.recent_files[:25]
+        if action in ("created", "opened", "modified", "renamed", "moved", "copied"):
+            fs_ctx = dict(self.state.filesystem_context or {})
+            if action == "created":
+                fs_ctx["last_created"] = str(p)
+            elif action == "opened":
+                fs_ctx["last_opened"] = str(p)
+            if p.parent.exists():
+                fs_ctx["current_dir"] = str(p.parent)
+            self.state.filesystem_context = fs_ctx
+        if persist:
+            self.save()
+
+    def record_folder_artifact(
+        self,
+        path: str,
+        action: str = "opened",
+        name: str = "",
+        persist: bool = True,
+    ) -> None:
+        raw = str(path or "").strip()
+        if not raw:
+            return
+        p = Path(raw)
+        norm = _norm_path_key(str(p))
+        ts = datetime.now().isoformat(timespec="microseconds")
+        entry = {
+            "path": str(p),
+            "name": name or p.name or str(p),
+            "action": action,
+            "timestamp": ts,
+            "deleted": action == "deleted",
+        }
+        self.state.recent_folders = [
+            it for it in self.state.recent_folders if _norm_path_key(str(it.get("path", ""))) != norm
+        ]
+        self.state.recent_folders.insert(0, entry)
+        self.state.recent_folders = self.state.recent_folders[:20]
+        if action in ("created", "opened", "listed") and p.exists():
+            fs_ctx = dict(self.state.filesystem_context or {})
+            fs_ctx["current_dir"] = str(p)
+            if action == "created":
+                fs_ctx["last_created"] = str(p)
+            elif action == "opened":
+                fs_ctx["last_opened"] = str(p)
+            self.state.filesystem_context = fs_ctx
+        if persist:
+            self.save()
+
+    def record_window_artifact(
+        self,
+        app: str,
+        title: str,
+        hwnd: int = 0,
+        persist: bool = True,
+    ) -> None:
+        app_clean = (app or "").strip()
+        title_clean = (title or "").strip()
+        if not app_clean and not title_clean:
+            return
+        if "j.a.r.v.i.s" in title_clean.lower() or "jarvis" == app_clean.lower():
+            return
+        ts = datetime.now().isoformat(timespec="microseconds")
+        key = (app_clean.lower(), title_clean.lower())
+        entry = {
+            "app": app_clean,
+            "title": title_clean[:120],
+            "hwnd": int(hwnd or 0),
+            "timestamp": ts,
+        }
+        self.state.recent_windows = [
+            w for w in self.state.recent_windows
+            if (str(w.get("app", "")).lower(), str(w.get("title", "")).lower()) != key
+        ]
+        self.state.recent_windows.insert(0, entry)
+        self.state.recent_windows = self.state.recent_windows[:15]
+        if persist:
+            self.save()
+
+    def _is_marked_deleted(self, path_str: str) -> bool:
+        nk = _norm_path_key(path_str)
+        for col in (self.state.recent_files, self.state.recent_folders):
+            for it in col:
+                if _norm_path_key(str(it.get("path", ""))) == nk and it.get("deleted"):
+                    return True
+        return False
+
+    def resolve_artifact_reference(
+        self,
+        reference: str,
+        expected_kind: str = "auto",
+    ) -> dict[str, Any] | None:
+        """
+        Resolve pronouns ('it', 'that', 'that file', 'that folder', 'idhi', 'adhi')
+        or partial names against recorded WorkingMemoryManager files/folders on disk.
+        """
+        low = re.sub(r"\s+", " ", (reference or "").strip().lower()).strip(" .,'\"?!")
+        kind_hint = expected_kind
+        if kind_hint == "auto":
+            if any(w in low for w in ("folder", "directory", "dir", "there", "inside it")):
+                kind_hint = "folder"
+            elif "file" in low:
+                kind_hint = "file"
+
+        def _valid_files() -> list[dict[str, Any]]:
+            out = []
+            for it in self.state.recent_files:
+                if it.get("deleted"):
+                    continue
+                p_str = str(it.get("path", ""))
+                if p_str and Path(p_str).exists() and Path(p_str).is_file():
+                    out.append({**it, "kind": "file"})
+            return out
+
+        def _valid_folders() -> list[dict[str, Any]]:
+            out = []
+            for it in self.state.recent_folders:
+                if it.get("deleted"):
+                    continue
+                p_str = str(it.get("path", ""))
+                if p_str and Path(p_str).exists() and Path(p_str).is_dir():
+                    out.append({**it, "kind": "folder"})
+            cur = (self.state.filesystem_context or {}).get("current_dir", "")
+            if cur and Path(cur).exists() and Path(cur).is_dir():
+                if not any(_norm_path_key(str(x.get("path", ""))) == _norm_path_key(cur) for x in out):
+                    out.append({"path": cur, "name": Path(cur).name or cur, "action": "current", "timestamp": "", "kind": "folder"})
+            return out
+
+        files = _valid_files() if kind_hint in ("auto", "file") else []
+        folders = _valid_folders() if kind_hint in ("auto", "folder") else []
+
+        is_generic = (
+            low in _GENERIC_FOLLOWUP_REFS
+            or any(
+                p in low
+                for p in (
+                    "just created", "just made", "i created", "we created",
+                    "just opened", "just listed", "previous one", "last one",
+                    "that file", "the file", "that folder", "the folder",
+                    "this file", "this folder", "recent file", "recent folder",
+                )
+            )
+        )
+        if is_generic:
+            if kind_hint == "file":
+                if self.state.recent_files and self.state.recent_files[0].get("deleted"):
+                    return None
+                return files[0] if files else None
+            if kind_hint == "folder":
+                if self.state.recent_folders and self.state.recent_folders[0].get("deleted"):
+                    return None
+                return folders[0] if folders else None
+            all_tracked = list(self.state.recent_files) + list(self.state.recent_folders)
+            all_tracked.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+            if all_tracked and all_tracked[0].get("deleted"):
+                return None
+            combined = files + folders
+            combined.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+            return combined[0] if combined else None
+
+        # Named / partial match in working memory artifacts
+        candidates = files + folders
+        exact = [
+            c for c in candidates
+            if str(c.get("name", "")).lower() == low or str(c.get("path", "")).lower() == low
+        ]
+        if exact:
+            return exact[0]
+        stem_hits = [c for c in candidates if Path(str(c.get("path", ""))).stem.lower() == low]
+        if stem_hits:
+            return stem_hits[0]
+        partial = [c for c in candidates if low in str(c.get("name", "")).lower()]
+        if partial:
+            return partial[0]
+        return None
+
     def sync_environment(self, live_state: Any, context: Any, browser_ctrl: Any = None) -> None:
         if live_state is not None:
             if getattr(live_state, "foreground_app", "") and "jarvis" not in getattr(live_state, "foreground_title", "").lower():
                 self.state.current_app = live_state.foreground_app
                 self.state.current_window = live_state.foreground_title
+                self.record_window_artifact(
+                    live_state.foreground_app,
+                    live_state.foreground_title,
+                    hwnd=getattr(live_state, "foreground_hwnd", 0),
+                    persist=False,
+                )
             elif getattr(live_state, "active_browser", ""):
                 self.state.current_app = live_state.active_browser
                 self.state.current_window = getattr(live_state, "browser_title", "")
             elif getattr(live_state, "explorer_hwnd", 0):
                 self.state.current_app = "explorer"
+
+            sessions = getattr(live_state, "sessions", None) or {}
+            for app_id, win in list(sessions.items())[:8]:
+                self.record_window_artifact(
+                    app_id,
+                    getattr(win, "title", ""),
+                    hwnd=getattr(win, "hwnd", 0),
+                    persist=False,
+                )
 
             if getattr(live_state, "active_browser", "") or (browser_ctrl and getattr(browser_ctrl, "active_browser", "")):
                 self.state.browser_context = {
@@ -150,10 +393,17 @@ class WorkingMemoryManager:
                     ],
                 }
 
-        fs_ctx: dict[str, Any] = {}
+        fs_ctx: dict[str, Any] = dict(self.state.filesystem_context or {})
+        existing_file_keys = {_norm_path_key(str(it.get("path", ""))) for it in self.state.recent_files}
+        existing_folder_keys = {_norm_path_key(str(it.get("path", ""))) for it in self.state.recent_folders}
+
         if context is not None:
             if getattr(context, "current_directory", None):
-                fs_ctx["current_dir"] = str(context.current_directory)
+                cur_str = str(context.current_directory)
+                fs_ctx["current_dir"] = cur_str
+                if _norm_path_key(cur_str) not in existing_folder_keys and not self._is_marked_deleted(cur_str):
+                    self.record_folder_artifact(cur_str, action="opened", persist=False)
+                    existing_folder_keys.add(_norm_path_key(cur_str))
             if getattr(context, "last_created_item", None):
                 fs_ctx["last_created"] = context.last_created_item.path
             if getattr(context, "last_opened_item", None):
@@ -163,13 +413,123 @@ class WorkingMemoryManager:
                 for it in (getattr(context, "recent_items", []) or [])[:6]
                 if it.kind in ("file", "folder")
             ]
+            for it in (getattr(context, "recent_items", []) or [])[:10]:
+                if it.kind == "file" and _norm_path_key(it.path) not in existing_file_keys and not self._is_marked_deleted(it.path):
+                    self.record_file_artifact(it.path, action=it.action or "opened", name=it.name, persist=False)
+                    existing_file_keys.add(_norm_path_key(it.path))
+                elif it.kind == "folder" and _norm_path_key(it.path) not in existing_folder_keys and not self._is_marked_deleted(it.path):
+                    self.record_folder_artifact(it.path, action=it.action or "opened", name=it.name, persist=False)
+                    existing_folder_keys.add(_norm_path_key(it.path))
+
         if live_state is not None and getattr(live_state, "explorer_selected", None):
             fs_ctx["explorer_selected"] = list(live_state.explorer_selected)[:6]
+            for sel_path in fs_ctx["explorer_selected"]:
+                p_sel = Path(sel_path)
+                if p_sel.is_file() and _norm_path_key(sel_path) not in existing_file_keys:
+                    self.record_file_artifact(sel_path, action="selected", persist=False)
+                elif p_sel.is_dir() and _norm_path_key(sel_path) not in existing_folder_keys:
+                    self.record_folder_artifact(sel_path, action="selected", persist=False)
         if live_state is not None and getattr(live_state, "explorer_folder", ""):
             fs_ctx["explorer_folder"] = live_state.explorer_folder
+            if _norm_path_key(live_state.explorer_folder) not in existing_folder_keys:
+                self.record_folder_artifact(live_state.explorer_folder, action="opened", persist=False)
         if fs_ctx:
             self.state.filesystem_context = fs_ctx
         self.save()
+
+    def _record_artifacts_from_tool(self, tool: str, args: dict[str, Any], ok: bool, data: Any) -> None:
+        if not ok:
+            return
+        if tool in ("folder_create", "folder_open", "explorer_back"):
+            path = ""
+            if isinstance(data, dict):
+                path = str(data.get("path") or data.get("target") or "")
+            if not path and isinstance(args, dict):
+                path = str(args.get("path") or "")
+            if path:
+                act = "created" if tool == "folder_create" else "opened"
+                self.record_folder_artifact(path, action=act, persist=False)
+        elif tool in ("file_create", "file_open"):
+            path = ""
+            if isinstance(data, dict):
+                path = str(data.get("path") or data.get("target") or "")
+            if not path and isinstance(args, dict):
+                path = str(args.get("path") or "")
+            if path:
+                act = "created" if tool == "file_create" else "opened"
+                self.record_file_artifact(path, action=act, persist=False)
+        elif tool == "open_item" and isinstance(data, dict):
+            path = str(data.get("path") or "")
+            kind = str(data.get("kind") or "")
+            name = str(data.get("name") or "")
+            if kind == "folder" and path:
+                self.record_folder_artifact(path, action="opened", name=name, persist=False)
+            elif kind == "file" and path:
+                self.record_file_artifact(path, action="opened", name=name, persist=False)
+            elif kind == "app":
+                self.record_window_artifact(name or path, name or path, persist=False)
+        elif tool in ("rename_item", "move_item", "copy_item"):
+            paths: list[str] = []
+            if isinstance(data, dict):
+                if data.get("path"):
+                    paths.append(str(data["path"]))
+                for mp in (data.get("moved") or []):
+                    paths.append(str(mp))
+            act = "modified" if tool == "rename_item" else ("moved" if tool == "move_item" else "copied")
+            for p_str in paths[:8]:
+                p = Path(p_str)
+                if p.is_dir():
+                    self.record_folder_artifact(p_str, action=act, persist=False)
+                else:
+                    self.record_file_artifact(p_str, action=act, persist=False)
+        elif tool in ("delete_item", "file_delete_candidates"):
+            deleted_list = []
+            if isinstance(data, dict):
+                deleted_list = [str(p) for p in (data.get("deleted") or []) if str(p)]
+            if not deleted_list and isinstance(args, dict) and args.get("target"):
+                deleted_list = [str(args["target"])]
+            for dpath in deleted_list:
+                p = Path(dpath)
+                nk = _norm_path_key(dpath)
+                in_folders = any(_norm_path_key(str(it.get("path", ""))) == nk for it in self.state.recent_folders)
+                if in_folders or p.is_dir():
+                    self.record_folder_artifact(dpath, action="deleted", persist=False)
+                else:
+                    self.record_file_artifact(dpath, action="deleted", persist=False)
+        elif tool in ("folder_inspect", "file_search", "file_analyze_cleanup"):
+            if isinstance(data, dict):
+                folder = str(data.get("folder") or "")
+                if folder:
+                    self.record_folder_artifact(folder, action="listed", persist=False)
+                for p_str in reversed(list(data.get("paths") or [])[:10]):
+                    p = Path(str(p_str))
+                    if p.is_dir():
+                        self.record_folder_artifact(str(p), action="listed", persist=False)
+                    else:
+                        self.record_file_artifact(str(p), action="listed", persist=False)
+            elif isinstance(data, list):
+                for m in reversed(data[:10]):
+                    m_path = getattr(m, "path", "") or (m.get("path", "") if isinstance(m, dict) else "")
+                    is_dir = getattr(m, "is_dir", False) if not isinstance(m, dict) else bool(m.get("is_dir"))
+                    if m_path:
+                        if is_dir:
+                            self.record_folder_artifact(m_path, action="listed", persist=False)
+                        else:
+                            self.record_file_artifact(m_path, action="listed", persist=False)
+        elif tool == "screenshot" and isinstance(data, dict) and data.get("path"):
+            self.record_file_artifact(str(data["path"]), action="created", persist=False)
+        elif tool == "coding_create_and_run" and getattr(data, "project_dir", None):
+            self.record_folder_artifact(str(data.project_dir), action="created", persist=False)
+        elif tool in ("system_app_open", "app_open", "window_focus"):
+            title = ""
+            app = ""
+            if isinstance(data, dict):
+                app = str(data.get("canonical_id") or data.get("display_name") or args.get("app_name") or args.get("title") or "")
+                title = str(data.get("display_name") or args.get("title") or app)
+            else:
+                app = str(args.get("app_name") or args.get("title") or "")
+                title = app
+            self.record_window_artifact(app, title, persist=False)
 
     def record_action(
         self,
@@ -179,6 +539,7 @@ class WorkingMemoryManager:
         summary: str,
         verification_status: str,
         verification_detail: str,
+        data: Any = None,
     ) -> None:
         entry = {
             "tool": tool,
@@ -193,6 +554,7 @@ class WorkingMemoryManager:
         self.state.completed_actions = self.state.completed_actions[-14:]
         self.state.tool_results.append(entry)
         self.state.tool_results = self.state.tool_results[-8:]
+        self._record_artifacts_from_tool(tool, args, ok, data)
         if not ok:
             self.state.errors.append(f"{tool}: {clip_text(summary, 220, tail_keep=80)}")
             self.state.errors = self.state.errors[-6:]
@@ -224,7 +586,7 @@ class WorkingMemoryManager:
 
     def to_prompt_block(self) -> str:
         st = self.state
-        if not st.active_goal and not st.completed_actions:
+        if not st.active_goal and not st.completed_actions and not st.recent_files and not st.recent_folders:
             return ""
         lines = [
             f"Working state for goal '{st.active_goal}' (task {st.task_id or '--'}, currently {st.status}).",
@@ -233,6 +595,17 @@ class WorkingMemoryManager:
             lines.append(f"Done criteria: {st.completion_criteria}")
         if st.current_app:
             lines.append(f"Focused app: {st.current_app} ('{st.current_window[:70]}')")
+        active_files = [f for f in st.recent_files if not f.get("deleted")][:5]
+        if active_files:
+            f_desc = "; ".join(f"{f.get('name')} ({f.get('action')} @ {f.get('timestamp', '')[:19]}): {f.get('path')}" for f in active_files)
+            lines.append(f"Recent files: {f_desc}")
+        active_folders = [d for d in st.recent_folders if not d.get("deleted")][:4]
+        if active_folders:
+            d_desc = "; ".join(f"{d.get('name')} ({d.get('action')} @ {d.get('timestamp', '')[:19]}): {d.get('path')}" for d in active_folders)
+            lines.append(f"Recent folders: {d_desc}")
+        if st.recent_windows:
+            w_desc = "; ".join(f"{w.get('app')} ('{w.get('title', '')[:40]}')" for w in st.recent_windows[:4])
+            lines.append(f"Recent windows: {w_desc}")
         if st.current_step:
             lines.append(f"Last step attempted: {st.current_step}")
         if st.next_intended_step:

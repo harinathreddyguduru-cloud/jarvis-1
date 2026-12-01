@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 from config.settings import PROJECT_ROOT, SettingsManager
 from core.permissions import PermissionManager
+
+FILE_CATEGORIES: dict[str, set[str]] = {
+    "images": {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".svg", ".heic", ".ico"},
+    "videos": {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"},
+    "audio": {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".wma"},
+    "documents": {".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".xlsx", ".xls", ".csv", ".pptx", ".ppt"},
+    "code": {".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".css", ".json", ".yaml", ".yml", ".sql", ".ps1"},
+    "archives": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2"},
+}
+
+CATEGORY_ALIASES: dict[str, str] = {
+    "image": "images", "images": "images", "photo": "images", "photos": "images",
+    "picture": "images", "pictures": "images", "pic": "images", "pics": "images",
+    "video": "videos", "videos": "videos", "movie": "videos", "movies": "videos",
+    "audio": "audio", "music": "audio", "song": "audio", "songs": "audio",
+    "doc": "documents", "docs": "documents", "document": "documents", "documents": "documents",
+    "code": "code", "script": "code", "scripts": "code",
+    "archive": "archives", "archives": "archives", "zip": "archives",
+}
 
 STOP_WORDS = {
     "find", "search", "locate", "open", "file", "files", "folder", "folders",
@@ -40,6 +60,19 @@ class FileMatch:
                 return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
             size /= 1024
         return f"{self.size_bytes} B"
+
+
+@dataclass
+class DirectoryInspectionResult:
+    ok: bool
+    folder: str
+    recursive: bool
+    total_count: int
+    folder_count: int = 0
+    matching_files: list[FileMatch] = field(default_factory=list)
+    matching_folders: list[FileMatch] = field(default_factory=list)
+    by_extension: dict[str, int] = field(default_factory=dict)
+    error: str = ""
 
 
 def _extract_keywords(query: str) -> list[str]:
@@ -75,8 +108,23 @@ class FileSearchTool:
         extension: str = "",
         max_results: int = 25,
         max_depth: int = 5,
+        recursive: bool = True,
+        category: str = "",
     ) -> list[FileMatch]:
+        cat_key = CATEGORY_ALIASES.get(category.strip().lower(), "")
+        if not cat_key and not extension.strip():
+            q_tokens = re.findall(r"[a-zA-Z]+", query.lower())
+            if len(q_tokens) <= 3:
+                for tok in q_tokens:
+                    if tok in CATEGORY_ALIASES:
+                        cat_key = CATEGORY_ALIASES[tok]
+                        break
+        cat_exts = FILE_CATEGORIES.get(cat_key, set()) if cat_key else set()
+
         keywords = _extract_keywords(query)
+        if cat_key:
+            keywords = [k for k in keywords if k not in CATEGORY_ALIASES]
+
         ext_norm = extension.strip().lower()
         if ext_norm and not ext_norm.startswith("."):
             ext_norm = "." + ext_norm
@@ -108,6 +156,7 @@ class FileSearchTool:
                 seen_roots.add(rk)
                 dedup_roots.append(resolved_r)
 
+        effective_depth = max_depth if recursive else 0
         matches_by_path: dict[str, FileMatch] = {}
         for root in dedup_roots:
             root_depth = len(root.parts)
@@ -117,12 +166,15 @@ class FileSearchTool:
                     d for d in dirnames
                     if d.lower() not in SKIP_DIRS and not d.startswith(".")
                 ]
-                if len(cur.parts) - root_depth > max_depth:
+                if len(cur.parts) - root_depth >= effective_depth:
+                    # Keep current dir files if depth == effective_depth, prune deeper descent
+                    if len(cur.parts) - root_depth > effective_depth:
+                        dirnames.clear()
+                        continue
                     dirnames.clear()
-                    continue
 
                 for dname in dirnames:
-                    if ext_norm:
+                    if ext_norm or cat_exts:
                         continue
                     full = (cur / dname).resolve()
                     score = self._score_name(dname, full, keywords, exact_filename or query)
@@ -132,11 +184,14 @@ class FileSearchTool:
                             matches_by_path[pk] = self._to_match(full, score + 1, is_dir=True)
 
                 for fname in filenames:
+                    f_ext = Path(fname).suffix.lower()
                     if ext_norm and not fname.lower().endswith(ext_norm):
+                        continue
+                    if cat_exts and f_ext not in cat_exts:
                         continue
                     full = (cur / fname).resolve()
                     score = self._score_name(fname, full, keywords, exact_filename or query)
-                    if score >= 4 or (not keywords and ext_norm):
+                    if score >= 4 or (not keywords and (ext_norm or cat_exts)):
                         pk = _norm_key(full)
                         final_score = max(score, 4)
                         if pk not in matches_by_path or final_score > matches_by_path[pk].score:
@@ -145,6 +200,124 @@ class FileSearchTool:
         matches = list(matches_by_path.values())
         matches.sort(key=lambda m: (m.score, m.modified), reverse=True)
         return matches[:max_results]
+
+    def inspect_directory(
+        self,
+        folder: str = "",
+        category: str = "",
+        extension: str = "",
+        query: str = "",
+        recursive: bool = True,
+        max_paths: int = 50,
+        current_dir: Path | None = None,
+    ) -> DirectoryInspectionResult:
+        """Reliably list and count files/folders using pathlib (recursive or non-recursive)."""
+        raw_folder = (folder or "").strip()
+        if raw_folder:
+            direct = Path(raw_folder).expanduser()
+            if direct.is_absolute() and direct.exists():
+                target_dir = direct.resolve()
+            else:
+                target_dir = self._resolve_folder(raw_folder, current_dir=current_dir)
+        elif current_dir and current_dir.exists():
+            target_dir = current_dir.resolve()
+        else:
+            roots = self.settings.get_allowed_search_roots()
+            target_dir = roots[0].resolve() if roots else self.settings.get_workspace_dir().resolve()
+
+        if not target_dir.exists() or not target_dir.is_dir():
+            return DirectoryInspectionResult(
+                ok=False,
+                folder=str(target_dir),
+                recursive=recursive,
+                total_count=0,
+                error=f"Directory does not exist: {target_dir}",
+            )
+        if self.permissions.is_path_blocked(target_dir):
+            return DirectoryInspectionResult(
+                ok=False,
+                folder=str(target_dir),
+                recursive=recursive,
+                total_count=0,
+                error=f"Access to protected directory is blocked: {target_dir}",
+            )
+
+        cat_key = CATEGORY_ALIASES.get(category.strip().lower(), "")
+        allowed_exts: set[str] = set(FILE_CATEGORIES.get(cat_key, set())) if cat_key else set()
+        if extension.strip():
+            parsed_exts = {
+                (part.strip().lower() if part.strip().startswith(".") else "." + part.strip().lower())
+                for part in extension.split(",")
+                if part.strip()
+            }
+            allowed_exts = (allowed_exts & parsed_exts) if allowed_exts else parsed_exts
+
+        q_low = query.strip().lower()
+        matching_files: list[FileMatch] = []
+        matching_folders: list[FileMatch] = []
+        ext_counts: Counter[str] = Counter()
+
+        def _iter_entries(root: Path):
+            if not recursive:
+                try:
+                    for item in root.iterdir():
+                        yield item
+                except OSError:
+                    return
+                return
+            stack = [root]
+            while stack:
+                cur_d = stack.pop()
+                try:
+                    children = sorted(cur_d.iterdir(), key=lambda p: p.name.lower())
+                except OSError:
+                    continue
+                for item in children:
+                    if item.is_dir():
+                        if item.name.lower() in SKIP_DIRS or item.name.startswith("."):
+                            continue
+                        stack.append(item)
+                        yield item
+                    else:
+                        yield item
+
+        total_files = 0
+        total_folders = 0
+        for item in _iter_entries(target_dir):
+            if item.is_dir():
+                if allowed_exts:
+                    continue
+                if q_low and q_low not in item.name.lower():
+                    continue
+                total_folders += 1
+                if len(matching_folders) < max_paths:
+                    matching_folders.append(self._to_match(item.resolve(), 10, is_dir=True))
+                continue
+
+            if not item.is_file():
+                continue
+            ext = item.suffix.lower() or "(no ext)"
+            if allowed_exts and item.suffix.lower() not in allowed_exts:
+                continue
+            if q_low and q_low not in item.name.lower():
+                continue
+            total_files += 1
+            ext_counts[ext] += 1
+            if len(matching_files) < max_paths:
+                matching_files.append(self._to_match(item.resolve(), 10, is_dir=False))
+
+        matching_files.sort(key=lambda m: m.name.lower())
+        matching_folders.sort(key=lambda m: m.name.lower())
+        return DirectoryInspectionResult(
+            ok=True,
+            folder=str(target_dir),
+            recursive=recursive,
+            total_count=total_files,
+            folder_count=total_folders,
+            matching_files=matching_files,
+            matching_folders=matching_folders,
+            by_extension=dict(sorted(ext_counts.items())),
+        )
 
     @staticmethod
     def _score_name(name: str, full_path: Path, keywords: list[str], target_phrase: str) -> int:
@@ -199,7 +372,7 @@ class FileSearchTool:
             is_dir=is_dir,
         )
 
-    def _resolve_folder(self, raw: str) -> Path:
+    def _resolve_folder(self, raw: str, current_dir: Path | None = None) -> Path:
         low = raw.strip().lower()
         if low in ("jarvis", "jarvis_project", "jarvis project", "this project"):
             return PROJECT_ROOT.resolve()
@@ -210,5 +383,6 @@ class FileSearchTool:
             raw,
             workspace_dir=self.settings.get_workspace_dir(),
             default_location=str(self.settings.get("app.default_creation_location", "desktop")),
+            current_dir=current_dir,
         )
         return resolved

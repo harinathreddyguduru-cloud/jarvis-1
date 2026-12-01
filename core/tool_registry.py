@@ -102,8 +102,9 @@ class ToolRegistry:
         if active_folder or active_app == "explorer" or any(
             k in low for k in (
                 "file", "folder", "dir", "desktop", "documents", "downloads", "pictures",
-                "image", "photo", "move", "copy", "rename", "delete", "trash", "clean",
-                "organize", "search", "open", "create", "back", "explorer", "it", "that", "there",
+                "image", "photo", "picture", "video", "count", "how many", "list", "inspect",
+                "check", "move", "copy", "rename", "delete", "trash", "clean", "organize",
+                "search", "open", "create", "back", "explorer", "it", "that", "there",
             )
         ):
             chosen_cats.add("Files & Storage")
@@ -351,7 +352,7 @@ class ToolRegistry:
             # --- Applications & System Tools ---
             ToolDefinition(
                 name="system_app_open",
-                description="Open a Windows system utility or Settings page (Settings, Control Panel, Task Manager, Device Manager, Regedit, Terminal, Services, etc.).",
+                description="Open a Windows system utility or Settings page (File Explorer, Settings, Control Panel, Task Manager, Device Manager, Regedit, Terminal, Services, etc.).",
                 category="Applications",
                 parameters={"app_name": "str", "canonical_id": "str = ''"},
                 required_params=["app_name"],
@@ -476,9 +477,17 @@ class ToolRegistry:
                 name="file_search",
                 description="Search permitted folders (Desktop, Documents, Downloads, Pictures, projects) for matching files.",
                 category="Files & Storage",
-                parameters={"query": "str", "folder": "str = ''", "extension": "str = ''"},
+                parameters={"query": "str", "folder": "str = ''", "extension": "str = ''", "category": "str = ''", "recursive": "bool = true"},
                 required_params=["query"],
                 risk_level=RiskLevel.LOW,
+            ),
+            ToolDefinition(
+                name="folder_inspect",
+                description="List and accurately count files/subfolders or file types (e.g., images, photos, videos, documents) in a directory recursively or non-recursively.",
+                category="Files & Storage",
+                parameters={"folder": "str = ''", "category": "str = ''", "extension": "str = ''", "query": "str = ''", "recursive": "bool = true"},
+                risk_level=RiskLevel.LOW,
+                validation_method="Direct pathlib directory traversal returning verified total count and paths.",
             ),
             ToolDefinition(
                 name="file_analyze_cleanup",

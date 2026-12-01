@@ -70,6 +70,8 @@ class JarvisAssistant:
         self.file_manager = FileManagerTool(self.settings, self.permissions)
         self.coding_agent = AutonomousCodingAgent(self.settings, self.model_manager, self.permissions)
 
+        self.session = ContinuousSessionEngine(self.context, self.apps.explorer, self.browser)
+        self.working_memory = WorkingMemoryManager(self.db)
         self.router = ToolRouter(
             settings=self.settings,
             permissions=self.permissions,
@@ -82,9 +84,8 @@ class JarvisAssistant:
             coding_agent=self.coding_agent,
             context=self.context,
             tool_registry=self.tool_registry,
+            working_memory=self.working_memory,
         )
-        self.session = ContinuousSessionEngine(self.context, self.apps.explorer, self.browser)
-        self.working_memory = WorkingMemoryManager(self.db)
         self.agent_runtime = AgentRuntime(
             settings=self.settings,
             model_manager=self.model_manager,
@@ -166,6 +167,23 @@ class JarvisAssistant:
             self.task_manager.update_task(task)
             return task
 
+        lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
+
+        if turn.classification == "CHAT":
+            chat_task = self.task_manager.create_task(text)
+            chat_task.status = TaskStatus.UNDERSTANDING
+            chat_task.classification = "CHAT"
+            chat_task.active_app = turn.active_app or live_state.foreground_app
+            chat_task.active_session = " | ".join(b for b in (live_state.browser_site, live_state.explorer_folder) if b)
+            self.task_manager.update_task(chat_task)
+            return self.agent_runtime.run_conversational(
+                task=chat_task,
+                user_text=text,
+                lang_style=lang_style,
+                lang_mode=lang_mode,
+                status_cb=status_cb,
+            )
+
         can_continue_task = (
             existing_task is not None
             and turn.classification in ("CONTINUE", "MODIFY_GOAL")
@@ -199,10 +217,13 @@ class JarvisAssistant:
         if status_cb:
             status_cb("Understanding request...")
 
-        lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
-
         # Stage 1: Deterministic Fast Path for simple unambiguous operations & explicit session shortcuts
-        intent = parse_structured_intent(text, self.context, session=self.session)
+        intent = parse_structured_intent(
+            text,
+            self.context,
+            session=self.session,
+            working_memory=self.working_memory,
+        )
         if intent.handled and intent.action == "clarify":
             task.status = TaskStatus.WAITING_INPUT
             task.final_response = intent.clarify_message
@@ -320,6 +341,7 @@ class JarvisAssistant:
                 summary=res.summary,
                 verification_status=ver.status.value,
                 verification_detail=ver.message,
+                data=res.data,
             )
             tool_records.append((step.tool, res.ok, res.data, res.summary))
             if res.ok:

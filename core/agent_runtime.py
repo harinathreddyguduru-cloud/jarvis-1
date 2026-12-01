@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from typing import Any, Callable
 
 from ai.model_manager import ModelManager
 from ai.ollama_client import OllamaCancelled, OllamaError
-from ai.prompts import AGENT_RUNTIME_SYSTEM_PROMPT
+from ai.prompts import AGENT_RUNTIME_SYSTEM_PROMPT, JARVIS_PERSONA_PROMPT
 from core.context_budget import ContextBudgetManager, clip_text
 from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
@@ -23,6 +24,33 @@ from memory.conversation_manager import ConversationManager
 from memory.memory_manager import MemoryManager
 
 logger = logging.getLogger("jarvis.agent_runtime")
+
+_PATH_ARG_KEYS = {"path", "target", "location", "destination", "folder", "target_dir", "backup_path"}
+
+
+def _normalize_tool_args(args: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize tool arguments so identical calls compare identically regardless of whitespace/path casing."""
+    if not isinstance(args, dict):
+        return {}
+    norm: dict[str, Any] = {}
+    for k in sorted(args.keys()):
+        v = args[k]
+        if isinstance(v, str):
+            s = v.strip()
+            if k in _PATH_ARG_KEYS and (":\\" in s or s.startswith("\\\\")):
+                s = os.path.normcase(os.path.normpath(s))
+            norm[k] = s
+        elif isinstance(v, dict):
+            norm[k] = _normalize_tool_args(v)
+        elif isinstance(v, list):
+            norm[k] = [x.strip() if isinstance(x, str) else x for x in v]
+        else:
+            norm[k] = v
+    return norm
+
+
+def _action_signature(tool_name: str, norm_args: dict[str, Any]) -> str:
+    return f"{tool_name}::{json.dumps(norm_args, sort_keys=True, ensure_ascii=False)}"
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
@@ -81,6 +109,126 @@ class AgentRuntime:
         self.task_manager = task_manager
         self.conversations = conversations
         self.memory = memory
+        self.last_action_history: list[tuple[str, dict[str, Any], str]] = []
+
+    def _state_fingerprint(self) -> str:
+        st = self.working_memory.state
+        return json.dumps(
+            {
+                "app": st.current_app,
+                "win": st.current_window[:60],
+                "url": st.browser_context.get("url", ""),
+                "dir": st.filesystem_context.get("current_dir", ""),
+                "exp": st.filesystem_context.get("explorer_folder", ""),
+                "n_files": len([f for f in st.recent_files if not f.get("deleted")]),
+                "n_folders": len([d for d in st.recent_folders if not d.get("deleted")]),
+            },
+            sort_keys=True,
+        )
+
+    def run_conversational(
+        self,
+        task: JarvisTask,
+        user_text: str,
+        lang_style: str,
+        lang_mode: str,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> JarvisTask:
+        """Respond naturally to pure conversation / general knowledge queries with zero tool calls."""
+        if task.is_cancelled:
+            return self._finish_cancelled(task, lang_style)
+
+        task.status = TaskStatus.PLANNING
+        task.current_tool = ""
+        task.current_action = "Conversing"
+        self.task_manager.update_task(task)
+        if status_cb:
+            status_cb("Thinking...")
+
+        lang_rule = (
+            "Reply in crisp, natural Indian English ONLY (zero Telugu words)."
+            if lang_style == "english" or lang_mode == "english"
+            else (
+                "Reply in natural Telugu script."
+                if lang_style == "telugu"
+                else "Reply in natural Andhra Pradesh Roman Telugu + English code-switching."
+            )
+        )
+        conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=8)
+        sys_content = (
+            f"{JARVIS_PERSONA_PROMPT}\n"
+            f"CONVERSATIONAL MODE: This is casual conversation or a general-knowledge question. "
+            f"Do NOT mention executing computer tools or fake system checks. "
+            f"Be warm, concise, and genuinely helpful.\n{lang_rule}"
+        )
+        if conv_summary:
+            sys_content += f"\nEarlier conversation summary:\n{clip_text(conv_summary, 700)}"
+
+        messages: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
+        for h in recent_hist:
+            if h.get("role") in ("user", "assistant") and h.get("content"):
+                messages.append({"role": h["role"], "content": str(h["content"])[:500]})
+        if not messages or messages[-1].get("role") != "user" or messages[-1].get("content") != user_text:
+            messages.append({"role": "user", "content": user_text})
+
+        reply_txt = ""
+        model = self.model_manager.resolve_model(role="main")
+        if model:
+            try:
+                self.model_manager.prepare_model(model)
+                num_ctx = int(self.settings.get("ai.max_context_tokens", 8192))
+                raw = self.model_manager.client.chat(
+                    model=model,
+                    messages=messages,
+                    temperature=0.5,
+                    num_ctx=min(num_ctx, 4096),
+                    num_predict=450,
+                    keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
+                    format_json=False,
+                    think=False,
+                    cancel_event=task.cancel_event,
+                    **self.model_manager.chat_kwargs(),
+                )
+                cleaned = (raw or "").strip()
+                if cleaned.startswith("{"):
+                    try:
+                        obj = _extract_json_dict(cleaned)
+                        cleaned = str(obj.get("reply", "")).strip() or cleaned
+                    except Exception:
+                        pass
+                reply_txt = cleaned
+            except OllamaCancelled:
+                return self._finish_cancelled(task, lang_style)
+            except Exception as exc:
+                logger.debug("Conversational LLM call fell back locally: %s", exc)
+
+        if not reply_txt:
+            te = lang_style != "english"
+            low = user_text.lower()
+            if any(w in low for w in ("thank", "dhanyavad")):
+                reply_txt = "You're welcome! Inka emaina help kavalante cheppandi." if te else "You're welcome! Let me know whenever you need anything else."
+            elif any(w in low for w in ("how are you", "ela unn", "bagunn", "em chesthunn", "బాగున్నావా")):
+                reply_txt = (
+                    "Nenu bagunnanu, ready ga unnanu! Meeru ela unnaru? Eeroju em help cheyyali?"
+                    if te
+                    else "I'm doing great and ready to help! How can I assist you today?"
+                )
+            else:
+                reply_txt = (
+                    "Namaskaram! Cheppandi, nenu meeko em help cheyyanu?"
+                    if te
+                    else "Hello! I'm here and ready whenever you need me. How can I help?"
+                )
+
+        task.steps = []
+        task.status = TaskStatus.COMPLETED
+        task.current_tool = ""
+        task.current_action = "Completed"
+        task.final_response = reply_txt
+        task.spoken_response = format_spoken_response(user_text, task, [], lang_style)
+        self.task_manager.update_task(task)
+        self.conversations.add_message("assistant", reply_txt, language=lang_style)
+        return task
 
     def _normalize_decision(self, data: dict[str, Any]) -> AgentStepDecision:
         # Support new AgentRuntime action schema AND backward-compatible legacy planner schema
@@ -297,6 +445,9 @@ class AgentRuntime:
         if task.is_cancelled:
             return self._finish_cancelled(task, lang_style)
 
+        if getattr(task, "classification", "") == "CHAT":
+            return self.run_conversational(task, user_text, lang_style, lang_mode, status_cb=status_cb)
+
         model = self.model_manager.resolve_model(role="main")
         if not model:
             msg = (
@@ -320,10 +471,15 @@ class AgentRuntime:
 
         deadline = time.monotonic() + timeout_sec
         extra_categories: set[str] = set()
-        seen_signatures: dict[str, int] = {}
+        action_history: list[tuple[str, dict[str, Any], str]] = []
+        self.last_action_history = action_history
+        executed_sigs: set[str] = set()
+        sig_last_status: dict[str, tuple[str, str]] = {}
         succeeded_readonly_tools: set[str] = set()
         readonly_once_tools = {"system_info", "security_status", "window_list"}
-        last_signature = ""
+        self_correction_retries = 0
+        no_progress_failures = 0
+        prev_state_fp = self._state_fingerprint()
         loop_hint = ""
         consecutive_failures = 0
         tool_records: list[tuple[str, bool, Any, str]] = []
@@ -445,24 +601,40 @@ class AgentRuntime:
                 self.memory.record_task(task.task_id, user_text, task.status.value, reply_txt[:300])
                 return task
 
-            # 3. DUPLICATE / LOOP GUARD
-            sig = f"{decision.tool}::{json.dumps(decision.args, sort_keys=True, ensure_ascii=False)}"
-            seen_count = seen_signatures.get(sig, 0)
-            if sig == last_signature or seen_count >= 2 or decision.tool in succeeded_readonly_tools:
-                loop_hint = (
-                    f"DUPLICATE ACTION BLOCKED: You already executed {decision.tool}. "
-                    "Use its result already shown above, pick a DIFFERENT tool for the remaining part of the goal, or return action='finish'."
+            # 3. DUPLICATE / LOOP-DETECTION & SELF-CORRECTION GUARD
+            norm_args = _normalize_tool_args(decision.args)
+            sig = _action_signature(decision.tool, norm_args)
+            is_duplicate_call = (sig in executed_sigs) or (decision.tool in succeeded_readonly_tools)
+            if is_duplicate_call:
+                action_history.append((decision.tool, norm_args, "BLOCKED"))
+                self.last_action_history = list(action_history)
+                prev_status, prev_msg = sig_last_status.get(sig, ("OK", "Already executed"))
+                self.working_memory.add_observation(
+                    f"Blocked repeat call: {decision.tool}({json.dumps(norm_args, ensure_ascii=False)[:80]}) [{prev_status}]"
                 )
-                self.working_memory.add_observation(f"Blocked duplicate call: {decision.tool}")
-                if seen_count >= 3 or (decision.tool in succeeded_readonly_tools and len(seen_signatures) > 2):
-                    return self._finish_incomplete(
-                        task, user_text, tool_records, lang_style, reason="Stopped repeated identical action loop."
+                if self_correction_retries >= 1:
+                    blocker = (
+                        f"Blocked repeated call to '{decision.tool}' with identical arguments after reflection retry. "
+                        f"Previous attempt [{prev_status}]: {clip_text(prev_msg, 220, tail_keep=0)}"
                     )
-                seen_signatures[sig] = seen_count + 1
+                    return self._finish_incomplete(
+                        task,
+                        user_text,
+                        tool_records,
+                        lang_style,
+                        reason=blocker,
+                        force_failed=(prev_status == "FAILED" or consecutive_failures > 0),
+                    )
+                self_correction_retries += 1
+                extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
+                loop_hint = (
+                    f"SELF-CORRECTION REQUIRED (REPEAT CALL BLOCKED): You already executed '{decision.tool}' "
+                    f"with args {json.dumps(norm_args, ensure_ascii=False)} (result: [{prev_status}] {clip_text(prev_msg, 180, tail_keep=0)}). "
+                    "Do NOT repeat the exact same call. First inspect directory or window state "
+                    "(e.g., folder_inspect, file_search, window_list, or uia_inspect) or check WorkingMemory paths, "
+                    "choose an alternative approach with updated arguments, OR finish cleanly via action='finish' explaining the outcome."
+                )
                 continue
-
-            seen_signatures[sig] = seen_count + 1
-            last_signature = sig
 
             # 4. RECORD STEP & EXECUTE ONE TOOL
             step_idx = len(task.steps)
@@ -512,24 +684,26 @@ class AgentRuntime:
                 verification_text=res.verification,
             )
 
+            result_status = "OK" if res.ok else "FAILED"
+            action_history.append((decision.tool, norm_args, result_status))
+            self.last_action_history = list(action_history)
+            executed_sigs.add(sig)
+            sig_last_status[sig] = (result_status, res.summary)
+
             step.result = res.summary
             step.verification_status = ver.status.value
             step.verification = f"[{ver.status.value}] {ver.message}"
             if res.ok:
                 step.status = StepStatus.DONE
                 consecutive_failures = 0
+                no_progress_failures = 0
+                self_correction_retries = 0
                 if decision.tool in readonly_once_tools:
                     succeeded_readonly_tools.add(decision.tool)
             else:
                 step.status = StepStatus.FAILED
                 step.error = res.summary
                 consecutive_failures += 1
-                loop_hint = (
-                    f"Previous tool '{decision.tool}' FAILED: {clip_text(res.summary, 300, tail_keep=100)}. "
-                    "Inspect the error and either choose an alternative tool/method or explain the failure honestly via action='finish'."
-                )
-                # Broaden tool pool on failure so recovery tools (UIA, search, settings, etc.) are visible
-                extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
 
             tool_records.append((decision.tool, res.ok, res.data, res.summary))
             self.working_memory.record_action(
@@ -539,9 +713,44 @@ class AgentRuntime:
                 summary=res.summary,
                 verification_status=ver.status.value,
                 verification_detail=ver.message,
+                data=res.data,
             )
             post_state = self.session.refresh_from_os(inspect_browser_uia=False)
             self.working_memory.sync_environment(post_state, self.session.context, self.session.browser)
+            new_fp = self._state_fingerprint()
+            state_progressed = (new_fp != prev_state_fp) or res.ok
+            prev_state_fp = new_fp
+
+            if not res.ok:
+                no_progress_failures = 1 if (state_progressed and no_progress_failures == 0) else (no_progress_failures + 1)
+                extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
+                if no_progress_failures >= 2 or consecutive_failures >= 2:
+                    if self_correction_retries >= 1:
+                        blocker = (
+                            f"Stopped after repeated failures without state progress on '{decision.tool}': "
+                            f"{clip_text(res.summary, 240, tail_keep=0)}"
+                        )
+                        return self._finish_incomplete(
+                            task,
+                            user_text,
+                            tool_records,
+                            lang_style,
+                            reason=blocker,
+                            force_failed=True,
+                        )
+                    self_correction_retries += 1
+                    loop_hint = (
+                        f"REFLECTION REQUIRED (2nd failure without progress): '{decision.tool}' failed with: "
+                        f"{clip_text(res.summary, 260, tail_keep=80)}. "
+                        "Inspect directory or window state first (folder_inspect, file_search, window_list, or uia_inspect) "
+                        "to try ONE alternative approach, or stop cleanly via action='finish' and explain the exact blocker."
+                    )
+                else:
+                    loop_hint = (
+                        f"Previous tool '{decision.tool}' FAILED: {clip_text(res.summary, 260, tail_keep=90)}. "
+                        "Inspect directory/window state or choose an alternative tool/arguments, or report the failure honestly via action='finish'."
+                    )
+
             task.active_app = self.working_memory.state.current_app or task.active_app
             session_bits = [
                 b for b in (
@@ -552,15 +761,6 @@ class AgentRuntime:
             ]
             task.active_session = " | ".join(session_bits) or task.active_session
             self.task_manager.update_task(task)
-
-            if consecutive_failures >= 3:
-                return self._finish_incomplete(
-                    task,
-                    user_text,
-                    tool_records,
-                    lang_style,
-                    reason="Stopped after 3 consecutive failed tool attempts.",
-                )
 
         # Completed loop via StopIteration (mocked tests) or max_iters reached
         if queued_legacy_steps:
@@ -584,7 +784,7 @@ class AgentRuntime:
                 qstep.verification = f"[{ver.status.value}] {ver.message}"
                 qstep.status = StepStatus.DONE if res.ok else StepStatus.FAILED
                 tool_records.append((qtool, res.ok, res.data, res.summary))
-                self.working_memory.record_action(qtool, qargs, res.ok, res.summary, ver.status.value, ver.message)
+                self.working_memory.record_action(qtool, qargs, res.ok, res.summary, ver.status.value, ver.message, data=res.data)
                 self.task_manager.update_task(task)
 
         return self._finish_incomplete(
@@ -613,11 +813,14 @@ class AgentRuntime:
         tool_records: list[tuple[str, bool, Any, str]],
         lang_style: str,
         reason: str = "",
+        force_failed: bool = False,
     ) -> JarvisTask:
         summary = self._summarize_executed(user_text, tool_records, lang_style)
         if reason:
             summary = f"{reason}\n\n{summary}".strip()
-        all_failed = bool(tool_records) and not any(ok for _, ok, _, _ in tool_records)
+        all_failed = force_failed or (bool(tool_records) and not any(ok for _, ok, _, _ in tool_records))
+        if reason:
+            task.error = reason
         task.status = TaskStatus.FAILED if all_failed else TaskStatus.COMPLETED
         task.current_tool = ""
         task.current_action = "Completed" if not all_failed else "Failed"

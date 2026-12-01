@@ -326,7 +326,7 @@ def verify_tool_outcome(
         )
 
     if tool_name in (
-        "system_info", "screenshot", "file_search", "file_analyze_cleanup", "summarize_last_search",
+        "system_info", "screenshot", "file_search", "folder_inspect", "file_analyze_cleanup", "summarize_last_search",
         "coding_create_and_run", "diagnose_slow_pc", "network_diagnostics", "security_status",
         "firewall_control", "service_manage", "process_manage", "startup_manage", "software_manage",
         "env_var_manage", "registry_read", "registry_search", "registry_modify", "registry_rollback",

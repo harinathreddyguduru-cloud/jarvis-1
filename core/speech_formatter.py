@@ -194,6 +194,21 @@ def format_spoken_response(
                 else f"I found {count} matching items and listed them on screen."
             )
 
+        if last_tool == "folder_inspect":
+            count = last_data.get("total_count", 0) if isinstance(last_data, dict) else 0
+            if not last_ok:
+                return (
+                    "Aa folder inspect cheyyalekapoyanu. Screen meeda error chudandi."
+                    if te
+                    else "I could not inspect that folder. Check the screen for details."
+                )
+            cat_lbl = str(last_data.get("category") or "files") if isinstance(last_data, dict) else "files"
+            return (
+                f"Aa folder lo {count} {cat_lbl} కనిపించాయి. Details screen meeda చూపిస్తున్నాను."
+                if te
+                else f"Found {count} matching {cat_lbl} in that folder and listed them on screen."
+            )
+
         if last_tool == "file_analyze_cleanup":
             return (
                 "Folder scan complete. Delete candidates list screen meeda చూపిస్తున్నాను."
