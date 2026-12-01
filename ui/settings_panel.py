@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from ai.model_manager import RECOMMENDED_MODELS
 from config.settings import PROJECT_ROOT, SettingsManager
 from memory.memory_manager import MemoryManager
-from voice.speech_synthesis import PIPER_TELUGU_CATALOG
+from voice.speech_synthesis import PERMANENT_TTS_ENGINE, PERMANENT_VOICE_ID, PERMANENT_VOICE_LABEL
 
 
 class SettingsPanel(QScrollArea):
@@ -36,7 +36,6 @@ class SettingsPanel(QScrollArea):
 
     settings_changed = Signal()
     pull_model_requested = Signal(str)
-    download_piper_requested = Signal(str)
     test_voice_requested = Signal()
     retry_gpu_requested = Signal()
 
@@ -120,24 +119,9 @@ class SettingsPanel(QScrollArea):
         self.lang_mode_cb.addItem("English (India)", "english")
         self.lang_mode_cb.addItem("Telugu", "telugu")
 
-        self.tts_engine_cb = QComboBox()
-        self.tts_engine_cb.addItem("Auto (Edge Neural if online, Piper+SAPI offline)", "auto")
-        self.tts_engine_cb.addItem("Offline Only (Piper Telugu + Windows SAPI)", "piper_offline")
-        self.tts_engine_cb.addItem("Free Edge Neural TTS (Best Telugu+English accent, online)", "edge_tts")
-        self.tts_engine_cb.addItem("Windows SAPI Only (Offline English)", "windows_sapi")
-
-        self.en_voice_cb = QComboBox()
-        self.te_voice_cb = QComboBox()
-        for vname in PIPER_TELUGU_CATALOG:
-            self.te_voice_cb.addItem(f"{vname} (~60 MB offline)", vname)
-
-        piper_row = QHBoxLayout()
-        piper_row.addWidget(self.te_voice_cb, stretch=1)
-        self.dl_piper_btn = QPushButton("Download Piper Telugu Voice")
-        self.dl_piper_btn.clicked.connect(
-            lambda: self.download_piper_requested.emit(self.te_voice_cb.currentData())
-        )
-        piper_row.addWidget(self.dl_piper_btn)
+        self.permanent_voice_lbl = QLabel(f"{PERMANENT_VOICE_LABEL} — Permanent Single Voice")
+        self.permanent_voice_lbl.setStyleSheet("color: #22D3EE; font-weight: 700;")
+        self.permanent_voice_lbl.setToolTip("All English, Telugu, and mixed JARVIS speech uses this locked voice permanently.")
 
         self.speed_spin = QDoubleSpinBox()
         self.speed_spin.setRange(0.6, 1.8)
@@ -169,13 +153,11 @@ class SettingsPanel(QScrollArea):
         self.barge_in_cb.addItem("Low (Strict anti-echo protection)", "low")
         self.barge_in_cb.addItem("Off (No voice barge-in)", "off")
 
-        test_voice_btn = QPushButton("Test Andhra Telugu + English Voice")
+        test_voice_btn = QPushButton("Test JARVIS Voice (Telugu + English)")
         test_voice_btn.clicked.connect(self.test_voice_requested.emit)
 
         v_form.addRow("Language Style:", self.lang_mode_cb)
-        v_form.addRow("TTS Engine:", self.tts_engine_cb)
-        v_form.addRow("Offline English Voice:", self.en_voice_cb)
-        v_form.addRow("Offline Telugu Voice:", piper_row)
+        v_form.addRow("JARVIS Voice:", self.permanent_voice_lbl)
         v_form.addRow("Speech Speed:", self.speed_spin)
         v_form.addRow("Volume:", self.vol_slider)
         v_form.addRow("", self.ptt_chk)
@@ -268,25 +250,15 @@ class SettingsPanel(QScrollArea):
             cb.addItems(choices)
             cb.setCurrentText(cur)
 
-    def populate_windows_voices(self, voices: list[str]) -> None:
-        cur = self.settings.get("voice.english_voice", "")
-        self.en_voice_cb.clear()
-        self.en_voice_cb.addItems(voices or ["Microsoft Ravi - English (India)", "Microsoft David Desktop - English (United States)"])
-        if cur:
-            idx = self.en_voice_cb.findText(cur)
-            if idx >= 0:
-                self.en_voice_cb.setCurrentIndex(idx)
-
     def load_settings(self) -> None:
         self.main_model_cb.setCurrentText(self.settings.get("ai.main_model", "qwen3:4b"))
         self.coding_model_cb.setCurrentText(self.settings.get("ai.coding_model", "qwen2.5-coder:3b"))
-        self.fallback_model_cb.setCurrentText(self.settings.get("ai.fallback_model", "qwen2.5:3b"))
+        self.fallback_model_cb.setCurrentText(self.settings.get("ai.fallback_model", "qwen2.5-coder:3b"))
         self._select_data(self.compute_device_cb, self.settings.get("ai.compute_device", "auto"))
         self._select_data(self.stt_device_cb, self.settings.get("voice.stt_device", "auto"))
 
         self._select_data(self.lang_mode_cb, self.settings.get("voice.language_mode", "telugu_english_mix"))
-        self._select_data(self.tts_engine_cb, self.settings.get("voice.tts_engine", "auto"))
-        self._select_data(self.te_voice_cb, self.settings.get("voice.telugu_voice", "te_IN-maya-medium"))
+        self.permanent_voice_lbl.setText(f"{PERMANENT_VOICE_LABEL} — Permanent Single Voice")
         self.speed_spin.setValue(float(self.settings.get("voice.speech_rate", 1.0)))
         self.vol_slider.setValue(int(float(self.settings.get("voice.volume", 0.9)) * 100))
         self.ptt_chk.setChecked(bool(self.settings.get("voice.push_to_talk", True)))
@@ -320,10 +292,13 @@ class SettingsPanel(QScrollArea):
         self.settings.set("voice.stt_device", self.stt_device_cb.currentData(), persist=False)
 
         self.settings.set("voice.language_mode", self.lang_mode_cb.currentData(), persist=False)
-        self.settings.set("voice.tts_engine", self.tts_engine_cb.currentData(), persist=False)
-        if self.en_voice_cb.currentText():
-            self.settings.set("voice.english_voice", self.en_voice_cb.currentText(), persist=False)
-        self.settings.set("voice.telugu_voice", self.te_voice_cb.currentData(), persist=False)
+        voice_section = self.settings.data.get("voice")
+        if isinstance(voice_section, dict):
+            for old_key in ("english_voice", "edge_english_voice", "telugu_voice", "edge_telugu_voice"):
+                voice_section.pop(old_key, None)
+        self.settings.set("voice.tts_engine", PERMANENT_TTS_ENGINE, persist=False)
+        self.settings.set("voice.primary_voice", PERMANENT_VOICE_ID, persist=False)
+        self.settings.set("voice.voice_display_name", PERMANENT_VOICE_LABEL, persist=False)
         self.settings.set("voice.speech_rate", round(self.speed_spin.value(), 2), persist=False)
         self.settings.set("voice.volume", round(self.vol_slider.value() / 100.0, 2), persist=False)
         self.settings.set("voice.push_to_talk", self.ptt_chk.isChecked(), persist=False)

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Generator
 
 import httpx
 
 logger = logging.getLogger("jarvis.ollama")
+
+
+class OllamaCancelled(RuntimeError):
+    """Raised when an in-flight Ollama request is aborted by user cancellation."""
 
 
 @dataclass
@@ -125,14 +130,18 @@ class OllamaClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float = 0.3,
-        num_ctx: int = 4096,
+        num_ctx: int = 8192,
         num_predict: int = 512,
         keep_alive: str = "3m",
         format_json: bool = False,
         think: bool | None = None,
         num_gpu: int | None = None,
         gpu_manager=None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OllamaCancelled("Task cancelled before Ollama inference.")
+
         options: dict[str, Any] = {
             "temperature": temperature,
             "num_ctx": num_ctx,
@@ -142,10 +151,11 @@ class OllamaClient:
         if num_gpu is not None:
             options["num_gpu"] = num_gpu
 
+        use_stream = cancel_event is not None
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
+            "stream": use_stream,
             "keep_alive": keep_alive,
             "options": options,
         }
@@ -158,27 +168,72 @@ class OllamaClient:
             dev_label = "CPU" if num_gpu == 0 else "GPU"
             gpu_manager.set_ai_task(f"LLM ({model})", dev_label)
 
+        def _post_once(req_payload: dict[str, Any]) -> str:
+            if not req_payload.get("stream"):
+                with httpx.Client(timeout=self.timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=req_payload)
+                    if resp.status_code == 400 and "think" in req_payload:
+                        req_payload.pop("think", None)
+                        resp = client.post(f"{self.base_url}/api/chat", json=req_payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    return (data.get("message", {}) or {}).get("content", "").strip()
+
+            # Streaming path enables rapid cancellation between token chunks
+            stream_timeout = httpx.Timeout(self.timeout, connect=10.0, read=self.timeout)
+            chunks: list[str] = []
+            with httpx.Client(timeout=stream_timeout) as client:
+                with client.stream("POST", f"{self.base_url}/api/chat", json=req_payload) as resp:
+                    if resp.status_code == 400 and "think" in req_payload:
+                        req_payload.pop("think", None)
+                        with client.stream("POST", f"{self.base_url}/api/chat", json=req_payload) as resp2:
+                            resp2.raise_for_status()
+                            for line in resp2.iter_lines():
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise OllamaCancelled("Task cancelled during Ollama inference.")
+                                if not line:
+                                    continue
+                                evt = json.loads(line)
+                                msg_part = (evt.get("message") or {}).get("content", "")
+                                if msg_part:
+                                    chunks.append(msg_part)
+                            return "".join(chunks).strip()
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise OllamaCancelled("Task cancelled during Ollama inference.")
+                        if not line:
+                            continue
+                        evt = json.loads(line)
+                        msg_part = (evt.get("message") or {}).get("content", "")
+                        if msg_part:
+                            chunks.append(msg_part)
+            return "".join(chunks).strip()
+
         try:
-            with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(f"{self.base_url}/api/chat", json=payload)
-                if resp.status_code == 400 and "think" in payload:
-                    payload.pop("think", None)
-                    resp = client.post(f"{self.base_url}/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-                content = (data.get("message", {}) or {}).get("content", "").strip()
-                if gpu_manager is not None:
-                    proc = self.get_running_processor(model)
-                    if num_gpu == 0:
-                        gpu_manager.report_gpu_success("ollama", "CPU (Forced)")
-                    elif "GPU" in proc:
-                        gpu_manager.report_gpu_success("ollama", f"GPU ({proc})")
-                    elif proc:
-                        gpu_manager.report_gpu_success("ollama", proc)
-                return content
+            content = _post_once(payload)
+            if gpu_manager is not None:
+                proc = self.get_running_processor(model)
+                if num_gpu == 0:
+                    gpu_manager.report_gpu_success("ollama", "CPU (Forced)")
+                elif "GPU" in proc:
+                    gpu_manager.report_gpu_success("ollama", f"GPU ({proc})")
+                elif proc:
+                    gpu_manager.report_gpu_success("ollama", proc)
+            return content
+        except OllamaCancelled:
+            raise
         except httpx.HTTPError as exc:
-            # Automatic CPU fallback if GPU execution failed
-            if num_gpu != 0 and gpu_manager is not None and gpu_manager.should_use_gpu("llm"):
+            # Only attempt CPU fallback on server/GPU runner failure (HTTP 5xx), not connect/404 errors
+            status_code = getattr(getattr(exc, "response", None), "status_code", 0)
+            should_retry_cpu = (
+                num_gpu != 0
+                and gpu_manager is not None
+                and gpu_manager.should_use_gpu("llm")
+                and (status_code >= 500 or isinstance(exc, httpx.ReadTimeout))
+                and not (cancel_event is not None and cancel_event.is_set())
+            )
+            if should_retry_cpu:
                 gpu_manager.report_fallback(
                     "ollama",
                     "Ollama GPU inference failed; using CPU fallback.",
@@ -187,11 +242,9 @@ class OllamaClient:
                 fallback_payload = json.loads(json.dumps(payload))
                 fallback_payload["options"]["num_gpu"] = 0
                 try:
-                    with httpx.Client(timeout=self.timeout) as client:
-                        resp2 = client.post(f"{self.base_url}/api/chat", json=fallback_payload)
-                        resp2.raise_for_status()
-                        data2 = resp2.json()
-                        return (data2.get("message", {}) or {}).get("content", "").strip()
+                    return _post_once(fallback_payload)
+                except OllamaCancelled:
+                    raise
                 except httpx.HTTPError as exc2:
                     raise OllamaError(f"Ollama chat failed on both GPU and CPU fallback for '{model}': {exc2}") from exc2
             raise OllamaError(f"Ollama chat failed for '{model}': {exc}") from exc
@@ -206,9 +259,12 @@ class OllamaClient:
                 resp = client.get(f"{self.base_url}/api/ps")
                 if resp.status_code != 200:
                     return ""
+                target = model_name.strip().lower()
                 for m in resp.json().get("models", []):
-                    name = m.get("name", "")
-                    if not model_name or model_name in name:
+                    name = (m.get("name") or "").strip().lower()
+                    base_name = name.split(":")[0]
+                    target_base = target.split(":")[0]
+                    if not target or name == target or (":" not in target and base_name == target_base):
                         vram = int(m.get("size_vram", 0) or 0)
                         total = int(m.get("size", 0) or 0)
                         if total > 0:

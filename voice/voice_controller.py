@@ -418,6 +418,23 @@ class VoiceController:
                     self._begin_listening(mode="interrupted", seed_frames=seed, already_speaking=True)
             else:
                 self._barge_in_streak = max(0, self._barge_in_streak - 1)
+            return
+
+        # 4. Executing / Processing -> Lightweight ONNX Wake-Word Interrupt (so "Hey JARVIS" mid-task cancels fast)
+        if state in (VoiceState.EXECUTING, VoiceState.PROCESSING) and self._hands_free_enabled:
+            oww = getattr(self.wake_detector, "oww", None)
+            if oww is not None and getattr(oww, "available", False):
+                score = oww.feed_audio(frame_512)
+                thresh = float(self.assistant.settings.get("voice.wake_word_threshold", 0.48))
+                if score >= max(0.55, thresh):
+                    logger.info("Voice wake interrupt triggered during %s (score=%.3f).", state.value, score)
+                    oww.reset()
+                    self.assistant.task_manager.cancel_active_task()
+                    self.assistant.tts.stop_speaking()
+                    self._emit_state(VoiceState.INTERRUPTED)
+                    if self.on_system_notice:
+                        self.on_system_notice("Interrupted active task by voice — listening...")
+                    self._begin_listening(mode="interrupted")
 
     def _looks_like_self_echo(self, transcript: str) -> bool:
         spoken = (self.assistant.tts.last_spoken_text or "").strip().lower()

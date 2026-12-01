@@ -96,7 +96,7 @@ def move_mouse(x: int, y: int) -> None:
 
 
 def click_mouse(x: int | None = None, y: int | None = None, button: str = "left", double: bool = False) -> None:
-    if x is not None and y is not None and (x > 0 or y > 0):
+    if x is not None and y is not None:
         move_mouse(x, y)
         time.sleep(0.03)
     down = win32con.MOUSEEVENTF_RIGHTDOWN if button == "right" else win32con.MOUSEEVENTF_LEFTDOWN

@@ -46,6 +46,7 @@ class TaskStep:
     result: str = ""
     error: str = ""
     verification: str = ""
+    verification_status: str = ""
     recovery_note: str = ""
 
 
@@ -57,8 +58,13 @@ class JarvisTask:
     steps: list[TaskStep] = field(default_factory=list)
     current_step_index: int = -1
     current_tool: str = ""
+    current_action: str = ""
     active_app: str = ""
     active_session: str = ""
+    upcoming_plan: list[str] = field(default_factory=list)
+    iteration_count: int = 0
+    max_iterations: int = 14
+    classification: str = ""
     authorization_required: bool = False
     authorization_note: str = ""
     error: str = ""

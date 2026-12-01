@@ -11,6 +11,7 @@ from typing import Any
 from ai.model_manager import ModelManager
 from ai.ollama_client import OllamaError
 from ai.prompts import PLANNER_SYSTEM_PROMPT
+from core.context_budget import ContextBudgetManager
 from core.tool_registry import ToolRegistry
 
 logger = logging.getLogger("jarvis.planner")
@@ -72,7 +73,8 @@ class TaskPlanner:
         from voice.language_handler import detect_language_style
         detected_style = detect_language_style(user_text)
 
-        tools_catalog = self.tool_registry.format_for_planner()
+        tools = self.tool_registry.select_relevant_tools(goal_text=user_text)
+        tools_catalog = self.tool_registry.format_compact_for_agent(tools)
         sys_content = PLANNER_SYSTEM_PROMPT + f"\n\nREGISTERED TOOLS & ARGUMENTS:\n{tools_catalog}\n"
         if language_mode == "english" or detected_style == "english":
             # Strip Telugu-example bias for small local models when user explicitly spoke pure English
@@ -81,7 +83,7 @@ class TaskPlanner:
                 '- User: "Jarvis, how are you?" -> {"type":"chat","reply":"I\'m doing great and ready to assist you. How can I help today?","steps":[]}\n'
                 '- User: "Turn Bluetooth off." -> {"type":"plan","reply":"Turning Bluetooth off.","steps":[{"title":"Turn Bluetooth off","tool":"system_setting_set","args":{"setting":"bluetooth","value":"off"}}]}\n'
                 '- User: "Find why my computer is slow." -> {"type":"plan","reply":"Inspecting CPU, RAM, startup apps, and temporary storage.","steps":[{"title":"Diagnose PC speed","tool":"diagnose_slow_pc","args":{"apply_safe_cleanup":false}}]}\n'
-                '- User: "Search for the latest AI news." -> {"type":"plan","reply":"Searching for the latest AI news in Brave.","steps":[{"title":"Search latest AI news in Brave","tool":"browser_search","args":{"query":"latest AI news","browser":"brave","summarize":true}}]}\n'
+                '- User: "Search for the latest AI news." -> {"type":"plan","reply":"Searching for the latest AI news in Brave.","steps":[{"title":"Search latest AI news in Brave","tool":"browser_search","args":{"query":"latest AI news","browser":"brave"}}]}\n'
                 f"\nREGISTERED TOOLS & ARGUMENTS:\n{tools_catalog}\n"
                 "\nCRITICAL LANGUAGE RULE: The user spoke PURE ENGLISH. Reply strictly in clear, natural English with ZERO Telugu words."
             )
@@ -90,22 +92,21 @@ class TaskPlanner:
         else:
             sys_content += "\nUSER LANGUAGE FOR THIS TURN: Respond naturally in polite Andhra Pradesh Telugu + English code-switching."
 
-        if memory_context:
-            sys_content += f"\n\nRELEVANT LOCAL CONTEXT:\n{memory_context}"
-
-        messages: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
-        for turn in conversation_history[-8:]:
-            role = turn.get("role", "user")
-            if role in ("user", "assistant"):
-                messages.append({"role": role, "content": turn.get("content", "")})
-        messages.append({"role": "user", "content": user_text})
+        num_ctx = int(self.model_manager.settings.get("ai.max_context_tokens", 8192))
+        budgeter = ContextBudgetManager(max_context_tokens=num_ctx, output_reserve=768)
+        messages = budgeter.build_messages(
+            system_prompt=sys_content,
+            user_turn=user_text,
+            memory_text=memory_context,
+            recent_history=conversation_history[-8:],
+        ).messages
 
         try:
             raw = self.model_manager.client.chat(
                 model=model,
                 messages=messages,
                 temperature=float(self.model_manager.settings.get("ai.temperature", 0.3)),
-                num_ctx=int(self.model_manager.settings.get("ai.max_context_tokens", 4096)),
+                num_ctx=num_ctx,
                 keep_alive=str(self.model_manager.settings.get("ai.keep_alive", "3m")),
                 format_json=True,
                 think=False,

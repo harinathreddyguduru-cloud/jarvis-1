@@ -12,6 +12,7 @@ from ai.prompts import JARVIS_PERSONA_PROMPT
 from automation.application_control import ApplicationController
 from automation.browser_control import BrowserController
 from config.settings import SettingsManager
+from core.agent_runtime import AgentRuntime
 from core.context_manager import ContextTracker
 from core.gpu_manager import GpuManager
 from core.intent import parse_structured_intent
@@ -23,6 +24,8 @@ from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStatus
 from core.tool_registry import ToolRegistry
+from core.verification import verify_tool_outcome
+from core.working_memory import WorkingMemoryManager
 from memory.conversation_manager import ConversationManager
 from memory.database import Database
 from memory.memory_manager import MemoryManager
@@ -81,6 +84,18 @@ class JarvisAssistant:
             tool_registry=self.tool_registry,
         )
         self.session = ContinuousSessionEngine(self.context, self.apps.explorer, self.browser)
+        self.working_memory = WorkingMemoryManager(self.db)
+        self.agent_runtime = AgentRuntime(
+            settings=self.settings,
+            model_manager=self.model_manager,
+            tool_registry=self.tool_registry,
+            router=self.router,
+            session=self.session,
+            working_memory=self.working_memory,
+            task_manager=self.task_manager,
+            conversations=self.conversations,
+            memory=self.memory,
+        )
 
         self.microphone = MicrophoneRecorder()
         self.stt = SpeechRecognizer(self.settings, gpu_manager=self.gpu_manager)
@@ -98,6 +113,45 @@ class JarvisAssistant:
             lang_style = detect_language_style(text)
             te = lang_style != "english"
             task = self.task_manager.create_task(text)
+            task.classification = "CANCEL"
+            task.status = TaskStatus.COMPLETED
+            task.current_action = "Cancelled"
+            task.final_response = (
+                f"Active task '{cancelled.user_request}' stopped safely."
+                if cancelled
+                else ("Currently running tasks ఏమీ లేవు." if te else "There are no active tasks running right now.")
+            )
+            task.spoken_response = (
+                ("Task stop చేశాను." if cancelled else "Running tasks ఏమీ లేవు.")
+                if te
+                else ("Stopped the active task." if cancelled else "Nothing is running right now.")
+            )
+            self.working_memory.update_plan(status="Cancelled", current_step="Stopped", next_intended="", upcoming_plan=[])
+            self.task_manager.update_task(task)
+            return task
+
+        lang_style = detect_language_style(text)
+        self.conversations.add_message("user", text, language=lang_style)
+
+        # Observe REAL Windows session state & sync WorkingMemory before classifying turn
+        live_state = self.session.refresh_from_os(inspect_browser_uia=True)
+        self.working_memory.sync_environment(live_state, self.context, self.browser)
+        existing_task = self.task_manager.get_active_task()
+        conv_summary, _ = self.conversations.build_summarized_history(recent_limit=6)
+        turn = self.session.classify_turn(
+            text,
+            active_task=existing_task,
+            working_memory=self.working_memory,
+            conversation_summary=conv_summary,
+            model_manager=self.model_manager,
+        )
+
+        if turn.classification == "CANCEL":
+            cancelled = self.task_manager.cancel_active_task()
+            self.tts.stop_speaking()
+            te = lang_style != "english"
+            task = self.task_manager.create_task(text)
+            task.classification = "CANCEL"
             task.status = TaskStatus.COMPLETED
             task.final_response = (
                 f"Active task '{cancelled.user_request}' stopped safely."
@@ -112,17 +166,9 @@ class JarvisAssistant:
             self.task_manager.update_task(task)
             return task
 
-        lang_style = detect_language_style(text)
-        self.conversations.add_message("user", text, language=lang_style)
-
-        # Observe REAL Windows session state before deciding intent, task continuity, or tools
-        live_state = self.session.refresh_from_os(inspect_browser_uia=True)
-        existing_task = self.task_manager.get_active_task()
-        turn = self.session.classify_turn(text, active_task=existing_task)
-
         can_continue_task = (
             existing_task is not None
-            and turn.relation in ("continuation", "same_app_task")
+            and turn.classification in ("CONTINUE", "MODIFY_GOAL")
             and existing_task.status not in (TaskStatus.CANCELLED,)
             and len(existing_task.steps) > 0
         )
@@ -130,87 +176,61 @@ class JarvisAssistant:
         if can_continue_task:
             task = existing_task
             task.status = TaskStatus.UNDERSTANDING
+            task.classification = turn.classification
+            if turn.classification == "MODIFY_GOAL" and turn.updated_goal:
+                task.user_request = turn.updated_goal
             if turn.active_app:
                 task.active_app = turn.active_app
             session_bits = [b for b in (turn.active_site, turn.active_folder) if b]
             task.active_session = " | ".join(session_bits) or task.active_session
+            self.working_memory.continue_or_modify_goal(
+                text,
+                modify=(turn.classification == "MODIFY_GOAL"),
+                updated_goal=turn.updated_goal,
+            )
         else:
             task = self.task_manager.create_task(text)
             task.status = TaskStatus.UNDERSTANDING
+            task.classification = turn.classification
             task.active_app = turn.active_app or live_state.foreground_app
             task.active_session = " | ".join(b for b in (live_state.browser_site, live_state.explorer_folder) if b)
+            self.working_memory.start_new_goal(task.task_id, text, preserve_env=True)
         self.task_manager.update_task(task)
         if status_cb:
             status_cb("Understanding request...")
 
         lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
 
-        # Stage 1: Session-Aware Structured Intent & Context Resolution
+        # Stage 1: Deterministic Fast Path for simple unambiguous operations & explicit session shortcuts
         intent = parse_structured_intent(text, self.context, session=self.session)
         if intent.handled and intent.action == "clarify":
             task.status = TaskStatus.WAITING_INPUT
             task.final_response = intent.clarify_message
             task.spoken_response = intent.clarify_message
+            self.working_memory.update_plan(status=TaskStatus.WAITING_INPUT.value)
             self.task_manager.update_task(task)
             self.conversations.add_message("assistant", task.final_response, language=lang_style)
             return task
 
+        if not intent.handled or not intent.steps:
+            # Stage 2: Continuous Iterative Observe -> Reason -> Act -> Verify AgentRuntime
+            return self.agent_runtime.run(
+                task=task,
+                user_text=text,
+                lang_style=lang_style,
+                lang_mode=lang_mode,
+                status_cb=status_cb,
+            )
+
         from core.planner import PlanDecision, PlannedStep
 
-        used_structured_intent = False
-        if intent.handled and intent.steps:
-            used_structured_intent = True
-            decision = PlanDecision(
-                plan_type="plan",
-                reply="",
-                steps=[PlannedStep(title=s.title, tool=s.tool, args=s.args) for s in intent.steps],
-                model_used="",
-            )
-        else:
-            task.status = TaskStatus.PLANNING
-            self.task_manager.update_task(task)
-            if status_cb:
-                status_cb("Planning autonomous execution...")
-            history = self.conversations.get_recent_messages(limit=8)
-            mem_ctx = self.memory.build_context_snippet()
-            live_ctx = self.session.build_live_prompt_context()
-            combined_ctx = "\n\n".join(
-                part for part in (mem_ctx, f"LIVE COMPUTER & SESSION CONTEXT:\n{live_ctx}" if live_ctx else "") if part
-            )
-
-            decision = self.planner.plan(
-                user_text=text,
-                conversation_history=history,
-                memory_context=combined_ctx,
-                language_mode=lang_mode,
-            )
-
-        if decision.plan_type == "error":
-            task.status = TaskStatus.FAILED
-            task.error = decision.reply
-            task.final_response = decision.reply
-            task.spoken_response = format_spoken_response(text, task, [], lang_style)
-            self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_style)
-            self.memory.record_task(task.task_id, text, task.status.value, decision.reply)
-            return task
-
-        if decision.plan_type == "clarify":
-            task.status = TaskStatus.WAITING_INPUT
-            task.final_response = decision.reply
-            task.spoken_response = format_spoken_response(text, task, [], lang_style)
-            self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_style)
-            return task
-
-        if decision.plan_type == "chat":
-            task.status = TaskStatus.COMPLETED
-            task.final_response = decision.reply
-            task.spoken_response = format_spoken_response(text, task, [], lang_style)
-            self.task_manager.update_task(task)
-            self.conversations.add_message("assistant", decision.reply, language=lang_style)
-            self.memory.record_task(task.task_id, text, task.status.value, decision.reply)
-            return task
+        used_structured_intent = True
+        decision = PlanDecision(
+            plan_type="plan",
+            reply="",
+            steps=[PlannedStep(title=s.title, tool=s.tool, args=s.args) for s in intent.steps],
+            model_used="",
+        )
 
         # Continuous Multi-Step Execution (appends follow-up steps without restarting completed ones!)
         from core.task_manager import TaskStep
@@ -283,7 +303,24 @@ class JarvisAssistant:
                         res = rec_res
 
             step.result = res.summary
-            step.verification = res.verification
+            ver = verify_tool_outcome(
+                tool_name=step.tool,
+                args=step.args,
+                ok=res.ok,
+                summary=res.summary,
+                data=res.data,
+                verification_text=res.verification,
+            )
+            step.verification_status = ver.status.value
+            step.verification = f"[{ver.status.value}] {ver.message}"
+            self.working_memory.record_action(
+                tool=step.tool,
+                args=step.args,
+                ok=res.ok,
+                summary=res.summary,
+                verification_status=ver.status.value,
+                verification_detail=ver.message,
+            )
             tool_records.append((step.tool, res.ok, res.data, res.summary))
             if res.ok:
                 step.status = StepStatus.DONE
@@ -321,14 +358,22 @@ class JarvisAssistant:
 
         # Refresh session metadata after execution so UI/followup always reflects current state
         post_state = self.session.refresh_from_os(inspect_browser_uia=False)
+        self.working_memory.sync_environment(post_state, self.context, self.browser)
         task.active_app = self.session.active_workflow_app or post_state.foreground_app or task.active_app
         task.active_session = " | ".join(
             b for b in (post_state.browser_site or self.browser.active_site, post_state.explorer_folder or self.apps.explorer.last_folder) if b
         ) or task.active_session
         task.current_tool = ""
         task.status = TaskStatus.FAILED if (any_failed and len(step_outputs) == 1) else TaskStatus.COMPLETED
+        task.current_action = "Completed" if task.status == TaskStatus.COMPLETED else "Failed"
         task.final_response = final_reply
         task.spoken_response = format_spoken_response(text, task, tool_records, lang_style)
+        self.working_memory.update_plan(
+            status=task.status.value,
+            current_step=task.steps[-1].title if task.steps else task.current_action,
+            next_intended="",
+            upcoming_plan=[],
+        )
         self.task_manager.update_task(task)
         self.conversations.add_message("assistant", final_reply, language=lang_style)
         self.memory.record_task(task.task_id, text, task.status.value, final_reply[:300])

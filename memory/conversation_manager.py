@@ -59,3 +59,32 @@ class ConversationManager:
     def new_session(self) -> str:
         self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:4]
         return self.session_id
+
+    def build_summarized_history(
+        self,
+        recent_limit: int = 6,
+        total_fetch: int = 20,
+        include_prior_sessions: bool = True,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """
+        Return `(older_summary, recent_turns)` so local LLM prompts keep cross-turn continuity
+        without overflowing `num_ctx`.
+        """
+        msgs = self.get_recent_messages(limit=total_fetch, session_only=True)
+        if len(msgs) < 3 and include_prior_sessions:
+            msgs = self.get_recent_messages(limit=total_fetch, session_only=False)
+        if not msgs:
+            return "", []
+        if len(msgs) <= recent_limit:
+            return "", msgs
+
+        older = msgs[:-recent_limit]
+        recent = msgs[-recent_limit:]
+        bullets: list[str] = []
+        for m in older:
+            role = "User" if m.get("role") == "user" else "JARVIS"
+            txt = " ".join(str(m.get("content", "")).split())
+            if len(txt) > 130:
+                txt = txt[:127] + "..."
+            bullets.append(f"- {role}: {txt}")
+        return "\n".join(bullets[-10:]), recent

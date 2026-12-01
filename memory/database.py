@@ -97,6 +97,12 @@ class Database:
                     action TEXT NOT NULL,
                     timestamp TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS working_state (
+                    key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             conn.commit()

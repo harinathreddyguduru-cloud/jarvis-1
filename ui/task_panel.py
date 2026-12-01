@@ -68,15 +68,27 @@ class TaskPanel(QFrame):
 
         self.request_lbl = QLabel("Goal: No active task.")
         self.request_lbl.setWordWrap(True)
+        self.task_id_lbl = QLabel("Task ID: -- | Mode: Ready")
+        self.task_id_lbl.setObjectName("MutedLabel")
         self.session_lbl = QLabel("Session: Idle")
         self.session_lbl.setStyleSheet("color: #38BDF8; font-size: 8.5pt; font-weight: 600;")
         self.step_lbl = QLabel("Step: --")
         self.step_lbl.setWordWrap(True)
+        self.action_lbl = QLabel("Action: --")
+        self.action_lbl.setWordWrap(True)
+        self.action_lbl.setObjectName("MutedLabel")
+        self.plan_lbl = QLabel("Upcoming Plan: --")
+        self.plan_lbl.setWordWrap(True)
+        self.plan_lbl.setObjectName("MutedLabel")
         self.tool_lbl = QLabel("Tool: -- | Auth: Auto")
         self.tool_lbl.setObjectName("MutedLabel")
         self.verify_lbl = QLabel("Verification: --")
         self.verify_lbl.setWordWrap(True)
         self.verify_lbl.setObjectName("MutedLabel")
+        self.error_lbl = QLabel("")
+        self.error_lbl.setWordWrap(True)
+        self.error_lbl.setStyleSheet("color: #F87171; font-size: 8.5pt;")
+        self.error_lbl.hide()
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -84,10 +96,14 @@ class TaskPanel(QFrame):
         self.steps_list.setMinimumHeight(130)
 
         t_lay.addWidget(self.request_lbl)
+        t_lay.addWidget(self.task_id_lbl)
         t_lay.addWidget(self.session_lbl)
         t_lay.addWidget(self.step_lbl)
+        t_lay.addWidget(self.action_lbl)
+        t_lay.addWidget(self.plan_lbl)
         t_lay.addWidget(self.tool_lbl)
         t_lay.addWidget(self.verify_lbl)
+        t_lay.addWidget(self.error_lbl)
         t_lay.addWidget(self.progress)
         t_lay.addWidget(self.steps_list)
 
@@ -158,12 +174,20 @@ class TaskPanel(QFrame):
         style = STATUS_BADGE_STYLES.get(task.status.value, "color: #22D3EE; font-weight: 700;")
         self.status_lbl.setStyleSheet(style)
         self.request_lbl.setText(f"Goal: {task.user_request}")
+        iter_txt = f" | Iter {task.iteration_count}/{task.max_iterations}" if task.iteration_count else ""
+        cls_txt = f" | {task.classification}" if task.classification else ""
+        self.task_id_lbl.setText(f"Task ID: {task.task_id}{cls_txt}{iter_txt}")
         app_txt = task.active_app or "Desktop"
         sess_txt = task.active_session or "Ready"
         self.session_lbl.setText(f"App: {app_txt} | Session: {sess_txt}")
 
         auth_txt = task.authorization_note or ("Requires Confirmation" if task.authorization_required else "Auto-Authorized")
         self.tool_lbl.setText(f"Tool: {task.current_tool or '--'} | Auth: {auth_txt}")
+
+        cur_act = task.current_action or (task.steps[task.current_step_index].title if 0 <= task.current_step_index < len(task.steps) else task.status.value)
+        self.action_lbl.setText(f"Action: {cur_act}")
+        plan_txt = " -> ".join(task.upcoming_plan[:4]) if task.upcoming_plan else "--"
+        self.plan_lbl.setText(f"Upcoming Plan: {plan_txt}")
 
         if 0 <= task.current_step_index < len(task.steps):
             cur = task.steps[task.current_step_index]
@@ -173,6 +197,14 @@ class TaskPanel(QFrame):
             self.step_lbl.setText(f"Step: {task.status.value}")
             ver = next((s.verification for s in reversed(task.steps) if s.verification), "")
             self.verify_lbl.setText(f"Verification: {ver or task.error or '--'}")
+
+        last_err = task.error or next((s.error for s in reversed(task.steps) if s.error), "")
+        if last_err:
+            self.error_lbl.setText(f"Error: {last_err[:160]}")
+            self.error_lbl.show()
+        else:
+            self.error_lbl.clear()
+            self.error_lbl.hide()
 
         self.steps_list.clear()
         if not task.steps:
@@ -202,6 +234,19 @@ class TaskPanel(QFrame):
             self.history_list.insertItem(0, f"{tag} {req_short} ({task.status.value})")
             while self.history_list.count() > 25:
                 self.history_list.takeItem(self.history_list.count() - 1)
+
+    def load_history(self, records: list[dict]) -> None:
+        """Populate Recent Execution History from SQLite on startup without duplicates."""
+        for r in records[:15]:
+            tid = str(r.get("task_id", ""))
+            if not tid or tid in self._history_ids:
+                continue
+            self._history_ids.add(tid)
+            st = str(r.get("status", ""))
+            tag = "[OK]" if st == TaskStatus.COMPLETED.value else ("[ERR]" if st == TaskStatus.FAILED.value else "[STOP]")
+            req = str(r.get("user_request", ""))
+            req_short = req[:42] + ("..." if len(req) > 42 else "")
+            self.history_list.addItem(f"{tag} {req_short} ({st})")
 
     def refresh_reminders(self, reminders: list) -> None:
         self.rem_list.clear()

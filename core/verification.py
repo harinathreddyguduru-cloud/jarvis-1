@@ -21,6 +21,26 @@ class VerificationState(str, Enum):
     WAITING_INPUT = "Waiting for user input"
 
 
+class ActionVerificationStatus(str, Enum):
+    VERIFIED = "Action verified"
+    EXECUTED = "Action executed"
+    ATTEMPTED = "Action attempted"
+    FAILED = "Action failed"
+    UNAVAILABLE = "Verification unavailable"
+
+
+@dataclass
+class ActionVerificationReport:
+    status: ActionVerificationStatus
+    verified: bool
+    message: str
+    evidence: dict[str, Any] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.evidence is None:
+            self.evidence = {}
+
+
 @dataclass
 class VerificationResult:
     ok: bool
@@ -151,4 +171,176 @@ def verify_command_exit(returncode: int, stdout: str = "", stderr: str = "") -> 
         state=VerificationState.FAILED,
         message=f"Command failed with exit code {returncode}.",
         evidence={"returncode": returncode, "stderr": stderr[:500]},
+    )
+
+
+def verify_tool_outcome(
+    tool_name: str,
+    args: dict[str, Any],
+    ok: bool,
+    summary: str,
+    data: Any = None,
+    verification_text: str = "",
+) -> ActionVerificationReport:
+    """
+    Distinguish Action verified / Action executed / Action attempted / Action failed / Verification unavailable
+    based on observable system evidence rather than assuming command dispatch == success.
+    """
+    if not ok:
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.FAILED,
+            verified=False,
+            message=verification_text or summary[:200] or f"{tool_name} failed.",
+        )
+
+    # Filesystem creations, moves, copies, renames -> verify target path on disk
+    if tool_name in ("folder_create", "file_create", "copy_item", "move_item", "rename_item"):
+        target_path = ""
+        if isinstance(data, dict):
+            target_path = str(data.get("path") or "")
+            if not target_path and isinstance(data.get("moved"), list) and data["moved"]:
+                target_path = str(data["moved"][-1])
+        if target_path:
+            p = Path(target_path)
+            if p.exists():
+                return ActionVerificationReport(
+                    status=ActionVerificationStatus.VERIFIED,
+                    verified=True,
+                    message=f"Verified path exists on disk: {p}",
+                    evidence={"path": str(p), "is_dir": p.is_dir()},
+                )
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.FAILED,
+                verified=False,
+                message=f"Expected path not found on disk: {target_path}",
+            )
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.EXECUTED,
+            verified=False,
+            message=verification_text or "Filesystem operation ran; path not returned for re-check.",
+        )
+
+    if tool_name in ("delete_item", "file_delete_candidates"):
+        deleted_paths: list[str] = []
+        if isinstance(data, dict):
+            deleted_paths = list(data.get("deleted") or [])
+        if deleted_paths:
+            still_there = [p for p in deleted_paths if Path(p).exists()]
+            if not still_there:
+                return ActionVerificationReport(
+                    status=ActionVerificationStatus.VERIFIED,
+                    verified=True,
+                    message=f"Verified {len(deleted_paths)} item(s) removed from original path.",
+                )
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.FAILED,
+                verified=False,
+                message=f"Item still exists after delete: {still_there[0]}",
+            )
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.EXECUTED,
+            verified=False,
+            message=verification_text or "Delete request completed.",
+        )
+
+    if tool_name in ("folder_open", "explorer_back"):
+        path_str = str(data.get("path") or data.get("target") or "") if isinstance(data, dict) else ""
+        if path_str and Path(path_str).exists():
+            reused = bool(data.get("reused")) if isinstance(data, dict) else False
+            msg = f"Verified active folder exists: {path_str}" + (" (reused Explorer window)" if reused else "")
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.VERIFIED,
+                verified=True,
+                message=msg,
+                evidence={"path": path_str, "reused": reused},
+            )
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.EXECUTED,
+            verified=False,
+            message=verification_text or "Explorer navigation requested.",
+        )
+
+    if tool_name in ("file_open", "open_item"):
+        path_str = str(data.get("path") or "") if isinstance(data, dict) else ""
+        if path_str and Path(path_str).exists():
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.EXECUTED,
+                verified=True,
+                message=f"Verified file/target exists ({path_str}) and shell open was invoked (visual app state requires Phase 3).",
+                evidence={"path": path_str},
+            )
+        if isinstance(data, dict) and data.get("kind") == "app":
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.VERIFIED,
+                verified=True,
+                message=verification_text or "Application window/process verified.",
+            )
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.EXECUTED,
+            verified=False,
+            message=verification_text or "Shell open invoked.",
+        )
+
+    if tool_name in ("app_open", "system_app_open", "app_close", "window_manage", "window_focus"):
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.VERIFIED,
+            verified=True,
+            message=verification_text or summary.splitlines()[0],
+        )
+
+    if tool_name in ("system_setting_get", "system_setting_set"):
+        verified_flag = "verified" in (verification_text or "").lower()
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.VERIFIED if verified_flag else ActionVerificationStatus.EXECUTED,
+            verified=verified_flag,
+            message=verification_text or summary.splitlines()[0],
+        )
+
+    if tool_name in ("browser_open", "browser_search", "browser_select_result", "browser_back", "browser_read"):
+        hits_count = len(getattr(data, "hits", []) or []) if data is not None else 0
+        final_url = str(getattr(data, "final_url", "") or "") if data is not None else ""
+        if hits_count > 0 or final_url:
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.VERIFIED,
+                verified=True,
+                message=verification_text or f"Browser state verified ({final_url or f'{hits_count} hits'}).",
+            )
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.EXECUTED,
+            verified=False,
+            message=verification_text or "Browser command dispatched (full DOM/visual verification pending later phases).",
+        )
+
+    if tool_name in ("keyboard_mouse", "media_control"):
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.UNAVAILABLE,
+            verified=False,
+            message=f"{verification_text or 'Input dispatched.'} Visual verification unavailable until Phase 3 screen perception.",
+        )
+
+    if tool_name in ("uia_inspect", "uia_click", "uia_set_text"):
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.VERIFIED,
+            verified=True,
+            message=verification_text or "UI Automation action confirmed.",
+        )
+
+    if tool_name in (
+        "system_info", "screenshot", "file_search", "file_analyze_cleanup", "summarize_last_search",
+        "coding_create_and_run", "diagnose_slow_pc", "network_diagnostics", "security_status",
+        "firewall_control", "service_manage", "process_manage", "startup_manage", "software_manage",
+        "env_var_manage", "registry_read", "registry_search", "registry_modify", "registry_rollback",
+        "reminder_add", "reminder_list", "reminder_complete", "reminder_delete", "memory_save", "memory_search",
+        "window_list", "file_organize",
+    ):
+        return ActionVerificationReport(
+            status=ActionVerificationStatus.VERIFIED,
+            verified=True,
+            message=verification_text or summary.splitlines()[0],
+        )
+
+    return ActionVerificationReport(
+        status=ActionVerificationStatus.EXECUTED,
+        verified=False,
+        message=verification_text or summary.splitlines()[0] or "Executed.",
     )

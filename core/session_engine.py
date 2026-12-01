@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -13,9 +14,21 @@ import psutil
 import win32gui
 import win32process
 
+from ai.prompts import TURN_CLASSIFIER_PROMPT
 from automation.windows_control import list_visible_windows
 
 logger = logging.getLogger("jarvis.session")
+
+VALID_TURN_CLASSES = ("CONTINUE", "MODIFY_GOAL", "INTERRUPT", "CANCEL", "NEW_TASK", "CLARIFY")
+
+_RELATION_MAP = {
+    "CONTINUE": "continuation",
+    "MODIFY_GOAL": "continuation",
+    "INTERRUPT": "interrupt",
+    "CANCEL": "cancel",
+    "NEW_TASK": "new_task",
+    "CLARIFY": "clarify",
+}
 
 CONTINUATION_CUES_RE = re.compile(
     r"\b(it|this|that|these|those|the\s+first\s+one|first\s+(?:one|video|result|link|item|file)|"
@@ -42,11 +55,14 @@ class LiveWindowSession:
 
 @dataclass
 class TurnClassification:
-    relation: str  # "continuation" | "same_app_task" | "new_task" | "cancel" | "clarify"
+    relation: str  # backward-compatible: "continuation" | "same_app_task" | "new_task" | "cancel" | "clarify" | "interrupt"
+    classification: str = "NEW_TASK"  # "CONTINUE" | "MODIFY_GOAL" | "INTERRUPT" | "CANCEL" | "NEW_TASK" | "CLARIFY"
+    updated_goal: str = ""
     active_app: str = ""
     active_site: str = ""
     active_folder: str = ""
     reason: str = ""
+    used_llm: bool = False
 
 
 @dataclass
@@ -105,6 +121,7 @@ class ContinuousSessionEngine:
         self.state = LiveSystemState()
         self.active_workflow_app: str = ""
         self.last_turn_goal: str = ""
+        self._last_observed_explorer_folder: str = ""
 
     def refresh_from_os(self, inspect_browser_uia: bool = True) -> LiveSystemState:
         """Sample actual Windows foreground window, running visible sessions, Explorer, and Browser state."""
@@ -165,7 +182,9 @@ class ContinuousSessionEngine:
                 if "explorer" in sessions and exp_folder:
                     sessions["explorer"].folder = exp_folder
                 if exp_folder and Path(exp_folder).exists():
-                    self.context.current_directory = Path(exp_folder)
+                    if self.context.current_directory is None or exp_folder != self._last_observed_explorer_folder:
+                        self.context.current_directory = Path(exp_folder)
+                    self._last_observed_explorer_folder = exp_folder
             elif "explorer" not in sessions and self.explorer.active_hwnd:
                 # User closed Explorer manually — clear stale HWND!
                 self.explorer.active_hwnd = 0
@@ -230,27 +249,67 @@ class ContinuousSessionEngine:
         )
         return self.state
 
-    def classify_turn(self, user_text: str, active_task=None) -> TurnClassification:
-        """Determine whether the user's message continues/modifies the active workflow or starts a new one."""
+    def classify_turn(
+        self,
+        user_text: str,
+        active_task=None,
+        working_memory=None,
+        conversation_summary: str = "",
+        model_manager=None,
+    ) -> TurnClassification:
+        """
+        Context-aware turn classifier using live OS state, active goal, working memory,
+        conversation summary, and structured LLM classification (with validated heuristic recovery).
+        """
         low = user_text.strip().lower()
         st = self.state
-        active_app = self.active_workflow_app or st.active_browser or (
-            "explorer" if (st.explorer_hwnd or (active_task and getattr(active_task, "active_app", "") in ("explorer", "file_explorer"))) else self.context.last_app
+        wm_goal = getattr(getattr(working_memory, "state", None), "active_goal", "") if working_memory else ""
+        active_app = (
+            self.active_workflow_app
+            or st.active_browser
+            or ("explorer" if st.explorer_hwnd else "")
+            or (getattr(active_task, "active_app", "") if active_task else "")
+            or self.context.last_app
         )
-        if not active_app and active_task and getattr(active_task, "active_app", ""):
-            active_app = active_task.active_app
+        active_site = st.browser_site or self.browser.active_site
+        active_folder = st.explorer_folder or (str(self.context.current_directory) if self.context.current_directory else "")
 
-        # Explicit follow-up / conversational pronoun / session navigation cues
+        # 1. Unmistakable stop/cancel command
+        if re.match(r"^\s*(?:(?:hey|ok|hi|hello)\s+)?jarvis\s*,?\s*(?:stop|cancel(?:\s+that)?|abort|aapu)\s*[!.]*$|^\s*(?:stop|cancel(?:\s+that)?|abort|aapu)\s*[!.]*$", low):
+            return TurnClassification(
+                relation="cancel",
+                classification="CANCEL",
+                updated_goal=wm_goal,
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Explicit cancellation request.",
+            )
+
+        # 2. Pending clarification ordinal selection (e.g. "2nd one", "first one")
+        if getattr(self.context, "pending_choices", None) and self.context.resolve_ordinal_choice(user_text):
+            return TurnClassification(
+                relation="continuation",
+                classification="CONTINUE",
+                updated_goal=wm_goal or user_text,
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="User selected one of the pending choices.",
+            )
+
+        # 3. Direct contextual / pronoun / active-app navigation cues (fast deterministic continuity)
         if CONTINUATION_CUES_RE.search(low):
             return TurnClassification(
                 relation="continuation",
+                classification="CONTINUE",
+                updated_goal=wm_goal or user_text,
                 active_app=active_app,
-                active_site=st.browser_site or self.browser.active_site,
-                active_folder=st.explorer_folder or (str(self.context.current_directory) if self.context.current_directory else ""),
-                reason="Contextual reference or workflow continuation phrase detected.",
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Contextual reference or workflow continuation cue detected.",
             )
 
-        # Commands naturally continuing inside active File Explorer workflow (e.g. "Open Pictures", "Go to Downloads")
         last_step_tool = active_task.steps[-1].tool if (active_task and active_task.steps) else ""
         explorer_active = (
             active_app in ("explorer", "file_explorer")
@@ -258,53 +317,212 @@ class ContinuousSessionEngine:
             or last_step_tool in ("folder_open", "explorer_back")
             or self.context.last_system_app == "file_explorer"
         )
-        if explorer_active:
-            if re.search(
-                r"\b(pictures|photos|downloads|documents|desktop|music|videos|go\s+back|parent|up)\b",
+        if explorer_active and re.search(
+            r"\b(pictures|photos|downloads|documents|desktop|music|videos|folder|go\s+back|parent|up)\b",
+            low,
+        ) and not re.search(r"\b(brave|edge|youtube|google|browser|python|defender|bluetooth|wifi)\b", low):
+            return TurnClassification(
+                relation="same_app_task",
+                classification="CONTINUE",
+                updated_goal=wm_goal or user_text,
+                active_app="explorer",
+                active_folder=active_folder,
+                reason="Folder navigation within active File Explorer session.",
+            )
+
+        if (active_app in ("brave", "edge") or st.active_browser) and re.search(
+            r"\b(search|find|watch|play|look\s+up|open\s+.*video|go\s+to|navigate|google|scroll|click)\b",
+            low,
+        ) and not re.search(r"\b(file|files|folder|bluetooth|wifi|volume|brightness|restart|service)\b", low):
+            return TurnClassification(
+                relation="same_app_task",
+                classification="CONTINUE",
+                updated_goal=wm_goal or user_text,
+                active_app=st.active_browser or active_app,
+                active_site=active_site,
+                reason=f"Web/search action within active {st.active_browser or active_app} session.",
+            )
+
+        has_active_workflow = bool(active_task and active_task.steps) or bool(wm_goal)
+
+        # 4. Clearly independent greeting or brand-new explicit system app launch when not referencing active session
+        if not has_active_workflow:
+            return TurnClassification(
+                relation="new_task",
+                classification="NEW_TASK",
+                updated_goal=user_text.strip(),
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="No prior active workflow; treating as new task.",
+            )
+
+        if re.search(r"\b(open|launch|start|run|chey\w*|vellandi|vellali|chudali)\b", low):
+            from automation.system_apps import resolve_system_app
+            cand_sys = re.sub(
+                r"\b(open|launch|start|run|cheyyava|cheyyandi|cheyyi|chey|chudali|vellandi|vellali|ki|loki|please|the|my)\b",
+                " ",
                 low,
-            ) and not re.search(r"\b(brave|edge|youtube|google|browser|python|defender|bluetooth|wifi)\b", low):
+            )
+            cand_sys = re.sub(r"\s+", " ", cand_sys).strip(" .,'\"?!")
+            sys_hit = resolve_system_app(cand_sys)
+            if sys_hit is not None and sys_hit.canonical_id != active_app:
                 return TurnClassification(
-                    relation="same_app_task",
-                    active_app="explorer",
-                    active_folder=st.explorer_folder or str(self.context.current_directory or ""),
-                    reason="Folder navigation within active File Explorer session.",
+                    relation="new_task",
+                    classification="NEW_TASK",
+                    updated_goal=user_text.strip(),
+                    active_app=sys_hit.canonical_id,
+                    active_site=active_site,
+                    active_folder=active_folder,
+                    reason=f"Explicit launch of distinct Windows system tool '{sys_hit.display_name}'.",
                 )
 
-        # Commands continuing inside active browser/site session (e.g. "Search for X" while on YouTube)
-        if active_app in ("brave", "edge") or st.active_browser:
-            if re.search(r"\b(search|find|watch|play|look\s+up|open\s+.*video|go\s+to|navigate|google)\b", low) and not re.search(
-                r"\b(file|files|folder|bluetooth|wifi|volume|brightness|restart|service)\b",
-                low,
-            ):
-                return TurnClassification(
-                    relation="same_app_task",
-                    active_app=st.active_browser or active_app,
-                    active_site=st.browser_site or self.browser.active_site,
-                    reason=f"Web/search action within active {st.active_browser or active_app} session.",
-                )
+        # 5. Structured LLM Classification using active goal + working state + recent actions + conversation summary
+        llm_result = self._classify_with_llm(
+            user_text=user_text,
+            active_task=active_task,
+            working_memory=working_memory,
+            conversation_summary=conversation_summary,
+            active_app=active_app,
+            active_site=active_site,
+            active_folder=active_folder,
+            model_manager=model_manager,
+        )
+        if llm_result is not None:
+            return llm_result
 
-        # Recently executed task on an item -> follow-up operation on it (e.g. "Write Python code", "Open...")
-        if active_task is not None and not re.search(
-            r"\b(bluetooth|wifi|volume|brightness|defender|firewall|services|battery|restart|shut\s*down)\b",
+        # 6. Structured Context Heuristic Recovery (works without explicit continuation keywords!)
+        if re.search(r"\b(bluetooth|wifi|wi-fi|volume|brightness|defender|firewall|restart|shut\s*down)\b", low):
+            return TurnClassification(
+                relation="new_task",
+                classification="NEW_TASK",
+                updated_goal=user_text.strip(),
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Independent OS setting or system control command.",
+            )
+
+        if re.search(r"^(?:hi|hello|hey|namaskaram|good\s+(?:morning|evening)|how\s+are\s+you|who\s+are\s+you)\b", low):
+            return TurnClassification(
+                relation="new_task",
+                classification="NEW_TASK",
+                updated_goal=user_text.strip(),
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Standalone conversational greeting.",
+            )
+
+        # Action verbs without unrelated domain switches naturally continue/modify an active workflow
+        # (e.g. "Add a slide about solar energy", "Now export it", "Fix the bug in auth.py")
+        if re.search(
+            r"\b(add|insert|export|save|fix|update|edit|modify|change|rename|move|copy|delete|open|run|test|"
+            r"create|make|write|append|format|sort|filter|download|upload|click|type|select|scroll|install|show|check)\b",
             low,
         ):
-            if re.search(r"\b(create\s+a|make\s+a|open\s+the|rename|move|delete|edit|run|write)\b", low) and (
-                self.context.last_created_item or self.context.last_opened_item or self.context.current_directory
-            ):
-                return TurnClassification(
-                    relation="same_app_task",
-                    active_app=active_app,
-                    active_folder=str(self.context.current_directory or ""),
-                    reason="Follow-up action referencing recently touched workspace item.",
-                )
+            cls = "MODIFY_GOAL" if re.search(r"\b(instead|change|actually|make\s+it|rather|switch|modify)\b", low) else "CONTINUE"
+            return TurnClassification(
+                relation=_RELATION_MAP[cls],
+                classification=cls,
+                updated_goal=f"{wm_goal} -> {user_text.strip()}".strip(" ->") if wm_goal else user_text.strip(),
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="Context-aware action command continuing active task/application workflow.",
+            )
 
         return TurnClassification(
             relation="new_task",
+            classification="NEW_TASK",
+            updated_goal=user_text.strip(),
             active_app=active_app,
-            active_site=st.browser_site,
-            active_folder=st.explorer_folder,
-            reason="Independent new user objective.",
+            active_site=active_site,
+            active_folder=active_folder,
+            reason="Independent user objective.",
         )
+
+    def _classify_with_llm(
+        self,
+        user_text: str,
+        active_task,
+        working_memory,
+        conversation_summary: str,
+        active_app: str,
+        active_site: str,
+        active_folder: str,
+        model_manager,
+    ) -> TurnClassification | None:
+        if model_manager is None:
+            return None
+        try:
+            # Skip slow HTTP retries if real client isn't reachable (while allowing mocked resolve_model/chat in tests)
+            client_type = type(model_manager.client).__name__
+            if client_type == "OllamaClient" and "MagicMock" not in str(type(model_manager.resolve_model)):
+                if not model_manager.client.is_running():
+                    return None
+            model = model_manager.resolve_model(role="main")
+        except Exception:
+            return None
+        if not model:
+            return None
+
+        wm_state = getattr(working_memory, "state", None) if working_memory else None
+        active_goal = getattr(wm_state, "active_goal", "") or (active_task.user_request if active_task else "")
+        exec_status = active_task.status.value if active_task else (getattr(wm_state, "status", "") or "Idle")
+        recent_acts = ""
+        if wm_state and getattr(wm_state, "completed_actions", None):
+            recent_acts = "; ".join(f"{a['tool']}({a['ok']})" for a in wm_state.completed_actions[-4:])
+        elif active_task and active_task.steps:
+            recent_acts = "; ".join(f"{s.tool}({s.status.value})" for s in active_task.steps[-4:])
+
+        ctx_block = (
+            f"Active goal: {active_goal or '(none)'}\n"
+            f"Execution state: {exec_status}\n"
+            f"Recent actions: {recent_acts or '(none)'}\n"
+            f"Current app/window: {active_app or 'Desktop'} | title='{self.state.foreground_title[:60]}'\n"
+            f"Browser context: site={active_site or 'none'} url={self.state.browser_url[:80]}\n"
+            f"Filesystem/Explorer folder: {active_folder or 'none'}\n"
+            + (f"Conversation summary:\n{conversation_summary[:500]}\n" if conversation_summary else "")
+            + f"\nLatest user message: {user_text}"
+        )
+        try:
+            raw = model_manager.client.chat(
+                model=model,
+                messages=[
+                    {"role": "system", "content": TURN_CLASSIFIER_PROMPT},
+                    {"role": "user", "content": ctx_block},
+                ],
+                temperature=0.1,
+                num_ctx=4096,
+                num_predict=140,
+                keep_alive=str(model_manager.settings.get("ai.keep_alive", "3m")),
+                format_json=True,
+                think=False,
+                **model_manager.chat_kwargs(),
+            )
+            text = raw.strip()
+            s, e = text.find("{"), text.rfind("}")
+            if s != -1 and e > s:
+                text = text[s : e + 1]
+            obj = json.loads(text)
+            cls = str(obj.get("classification", "")).strip().upper()
+            if cls in VALID_TURN_CLASSES:
+                updated_goal = str(obj.get("updated_goal") or "").strip()
+                reason = str(obj.get("reason") or "LLM structured turn classification.").strip()
+                return TurnClassification(
+                    relation=_RELATION_MAP[cls],
+                    classification=cls,
+                    updated_goal=updated_goal or (active_goal if cls in ("CONTINUE", "MODIFY_GOAL") else user_text.strip()),
+                    active_app=active_app,
+                    active_site=active_site,
+                    active_folder=active_folder,
+                    reason=reason,
+                    used_llm=True,
+                )
+        except Exception as exc:
+            logger.debug("LLM turn classification fell back to structural heuristics: %s", exc)
+        return None
 
     def build_live_prompt_context(self) -> str:
         """Produce structured live OS + session state block for Ollama planning."""

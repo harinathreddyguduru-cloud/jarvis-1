@@ -66,6 +66,108 @@ class ToolRegistry:
                 lines.append(f"- {t.name}({params}){risk_tag} -> {t.description}")
         return "\n".join(lines)
 
+    def list_categories(self) -> list[str]:
+        cats: list[str] = []
+        for t in self._tools.values():
+            if t.category not in cats:
+                cats.append(t.category)
+        return cats
+
+    def select_relevant_tools(
+        self,
+        goal_text: str,
+        active_app: str = "",
+        active_site: str = "",
+        active_folder: str = "",
+        extra_categories: set[str] | None = None,
+        used_tools: list[str] | None = None,
+    ) -> list[ToolDefinition]:
+        """Select a focused, dynamically budgeted subset of tools relevant to the active task & OS state."""
+        low = f"{goal_text} {active_app} {active_site}".lower()
+        chosen_cats: set[str] = {"UI & Desktop Interaction", "Applications"}
+        if extra_categories:
+            chosen_cats.update(extra_categories)
+
+        # Always keep Browser & Web if browser/site is active or web terms appear
+        if active_app in ("brave", "edge", "chrome") or active_site or any(
+            k in low for k in (
+                "browser", "brave", "edge", "youtube", "google", "github", "wikipedia",
+                "search", "web", "url", "http", "tab", "video", "trailer", "news",
+                "article", "page", "site", "pause", "play", "watch", "back",
+            )
+        ):
+            chosen_cats.add("Browser & Web")
+
+        # Files & Storage
+        if active_folder or active_app == "explorer" or any(
+            k in low for k in (
+                "file", "folder", "dir", "desktop", "documents", "downloads", "pictures",
+                "image", "photo", "move", "copy", "rename", "delete", "trash", "clean",
+                "organize", "search", "open", "create", "back", "explorer", "it", "that", "there",
+            )
+        ):
+            chosen_cats.add("Files & Storage")
+
+        # Windows Settings / Diagnostics / Admin / Registry
+        if active_app in ("windows_settings", "powershell", "terminal") or any(
+            k in low for k in (
+                "setting", "volume", "mute", "brightness", "dark", "light", "night",
+                "bluetooth", "wifi", "wi-fi", "power", "battery", "wallpaper", "dnd",
+                "slow", "speed", "cpu", "ram", "disk", "memory", "network", "dns",
+                "internet", "firewall", "defender", "service", "process", "kill",
+                "startup", "install", "software", "winget", "driver", "event", "env",
+                "registry", "regedit", "hklm", "hkcu", "display", "resolution", "system",
+            )
+        ):
+            chosen_cats.update({"Windows Settings", "Diagnostics & Admin"})
+            if any(k in low for k in ("registry", "regedit", "hklm", "hkcu", "key")):
+                chosen_cats.add("Windows Registry")
+
+        # Coding
+        if active_app == "vscode" or any(
+            k in low for k in ("code", "python", "script", "project", "program", "bug", "test", "app", "build", "fix", "repo")
+        ):
+            chosen_cats.update({"Coding", "Files & Storage"})
+
+        # Reminders & Memory
+        if any(k in low for k in ("remind", "reminder", "memory", "remember", "preference", "todo", "task")):
+            chosen_cats.add("Reminders & Memory")
+
+        # Include categories of any tools already executed in this workflow so follow-ups stay coherent
+        for ut in (used_tools or []):
+            tdef = self.get(ut)
+            if tdef is not None:
+                chosen_cats.add(tdef.category)
+
+        # If nothing domain-specific triggered (very vague or general request), keep common core categories
+        if len(chosen_cats) <= 2:
+            chosen_cats.update({"Files & Storage", "Browser & Web", "Windows Settings"})
+
+        return [t for t in self._tools.values() if t.category in chosen_cats]
+
+    def format_compact_for_agent(self, tools: list[ToolDefinition]) -> str:
+        """Render ultra-compact schema for selected tools + omitted category list for on-demand expansion."""
+        selected_names = {t.name for t in tools}
+        by_cat: dict[str, list[ToolDefinition]] = {}
+        for t in tools:
+            by_cat.setdefault(t.category, []).append(t)
+
+        lines: list[str] = []
+        for cat, items in by_cat.items():
+            lines.append(f"[{cat}]")
+            for t in items:
+                params = ", ".join(
+                    f"{k}*" if k in t.required_params else k for k in t.parameters
+                )
+                risk = f"[{t.risk_level.value}] " if t.risk_level != RiskLevel.LOW else ""
+                desc = t.description.split(".", 1)[0][:110]
+                lines.append(f"- {t.name}({params}): {risk}{desc}")
+
+        omitted = [c for c in self.list_categories() if all(t.name not in selected_names for t in self._tools.values() if t.category == c)]
+        if omitted:
+            lines.append(f"[Omitted categories — request expand_tools if needed: {', '.join(omitted)}]")
+        return "\n".join(lines)
+
     def _register_builtin_catalog(self) -> None:
         catalog = [
             # --- Windows Settings & Direct Control ---
@@ -80,7 +182,7 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="system_setting_set",
-                description="Directly change a Windows setting and verify resulting state: volume (0-100), mute (on/off), brightness (0-100), dark_mode (on/off), night_light (on/off), bluetooth (on/off), wifi (on/off), power_plan (balanced/high_performance/power_saver), wallpaper (image path), dnd (on/off), taskbar_autohide (on/off).",
+                description="Directly change a Windows setting and verify resulting state: volume (0-100), mute (on/off), brightness (0-100), dark_mode (on/off), night_light (on/off), bluetooth (on/off), wifi (on/off), power_plan (balanced/high_performance/power_saver), wallpaper (image path), dnd (on/off).",
                 category="Windows Settings",
                 parameters={"setting": "str", "value": "str"},
                 required_params=["setting", "value"],

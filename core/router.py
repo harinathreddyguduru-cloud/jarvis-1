@@ -242,14 +242,60 @@ class ToolRouter:
             if ctx_hit and Path(ctx_hit.path).exists():
                 return Path(ctx_hit.path).resolve(), []
 
-        # 2b. Semantic role hints inside Explorer selection or active directory ("the image", "the main file")
+        # 2b. Semantic & ordinal role hints inside Explorer selection or active directory
+        # ("the image", "the first image", "second file", "the main file", direct child match)
         low_t = t.lower()
         cur_dir = self.context.current_directory if (self.context and self.context.current_directory) else None
         if cur_dir is None and self.apps.explorer.last_folder and Path(self.apps.explorer.last_folder).exists():
             cur_dir = Path(self.apps.explorer.last_folder)
         if cur_dir and cur_dir.exists() and cur_dir.is_dir():
+            import re as _re
+
+            img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+            vid_exts = (".mp4", ".mkv", ".avi", ".mov", ".webm")
+            doc_exts = (".pdf", ".docx", ".doc", ".pptx", ".xlsx", ".txt", ".md")
+
+            m_ord = _re.match(
+                r"^(?:the\s+)?(1st|first|2nd|second|3rd|third|4th|fourth|5th|fifth|last)"
+                r"(?:\s+(image|photo|picture|pic|video|file|folder|directory|document|doc|item))?$",
+                low_t,
+            )
+            if m_ord:
+                ord_word = m_ord.group(1)
+                noun = m_ord.group(2) or ("folder" if kind == "folder" else ("file" if kind == "file" else ""))
+                if noun:
+                    ord_idx_map = {
+                        "1st": 0, "first": 0, "2nd": 1, "second": 1, "3rd": 2, "third": 2,
+                        "4th": 3, "fourth": 3, "5th": 4, "fifth": 4, "last": -1,
+                    }
+                    if noun in ("folder", "directory"):
+                        candidates = sorted((p for p in cur_dir.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+                    elif noun in ("image", "photo", "picture", "pic"):
+                        candidates = sorted(
+                            (p for p in cur_dir.iterdir() if p.is_file() and p.suffix.lower() in img_exts),
+                            key=lambda p: p.name.lower(),
+                        )
+                    elif noun == "video":
+                        candidates = sorted(
+                            (p for p in cur_dir.iterdir() if p.is_file() and p.suffix.lower() in vid_exts),
+                            key=lambda p: p.name.lower(),
+                        )
+                    elif noun in ("document", "doc"):
+                        candidates = sorted(
+                            (p for p in cur_dir.iterdir() if p.is_file() and p.suffix.lower() in doc_exts),
+                            key=lambda p: p.name.lower(),
+                        )
+                    elif noun == "file":
+                        candidates = sorted((p for p in cur_dir.iterdir() if p.is_file()), key=lambda p: p.name.lower())
+                    else:
+                        candidates = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower())
+
+                    idx = ord_idx_map[ord_word]
+                    if candidates and (idx == -1 or idx < len(candidates)):
+                        return candidates[idx].resolve(), []
+
             if low_t in ("the image", "image", "photo", "the photo", "picture", "the picture"):
-                imgs = [p for p in cur_dir.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")]
+                imgs = sorted((p for p in cur_dir.iterdir() if p.is_file() and p.suffix.lower() in img_exts), key=lambda p: p.name.lower())
                 if len(imgs) == 1:
                     return imgs[0].resolve(), []
                 if imgs:
@@ -260,7 +306,7 @@ class ToolRouter:
                     if p.exists() and p.is_file():
                         return p.resolve(), []
             if low_t in ("the text file", "text file", "the file", "file"):
-                txts = [p for p in cur_dir.iterdir() if p.is_file()]
+                txts = sorted((p for p in cur_dir.iterdir() if p.is_file()), key=lambda p: p.name.lower())
                 if len(txts) == 1:
                     return txts[0].resolve(), []
             # Match named folder/file directly inside active Explorer/session folder first (e.g., "wedding" inside Pictures)
@@ -824,10 +870,18 @@ class ToolRouter:
             send_hotkey_str(keys)
             return ToolResult(ok=True, summary=f"Pressed hotkey '{keys}'.", verification="Executed Win32 keybd_event.")
         if act == "click":
-            x = int(args.get("x", 0))
-            y = int(args.get("y", 0))
-            click_mouse(x or None, y or None)
-            return ToolResult(ok=True, summary=f"Clicked mouse at ({x}, {y}).", verification="Sent Win32 mouse event.")
+            x = args.get("x")
+            y = args.get("y")
+            px = int(x) if x is not None and str(x).strip() != "" else None
+            py = int(y) if y is not None and str(y).strip() != "" else None
+            btn = str(args.get("button", "left")).lower()
+            dbl = bool(args.get("double") is True or str(args.get("double", "")).lower() == "true")
+            click_mouse(px, py, button=btn, double=dbl)
+            return ToolResult(
+                ok=True,
+                summary=f"Clicked {btn} mouse button{' (double)' if dbl else ''} at ({px}, {py}).",
+                verification="Sent Win32 mouse event.",
+            )
         if act == "scroll":
             scroll_mouse(int(args.get("clicks", -3)))
             return ToolResult(ok=True, summary="Scrolled mouse wheel.", verification="Sent Win32 wheel event.")

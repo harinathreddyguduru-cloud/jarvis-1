@@ -95,6 +95,7 @@ class MainWindow(QMainWindow):
         self.assistant.microphone.level_callback = lambda lvl: self.bridge.mic_level.emit(lvl)
         self.assistant.microphone.waveform_callback = lambda bars: self.bridge.waveform_bars.emit(bars)
         self.assistant.gpu_manager.subscribe_notices(lambda msg: self.bridge.system_notice.emit(msg))
+        self.assistant.tts.error_callback = lambda msg: self.bridge.system_notice.emit(msg)
 
         # Background reminder watcher & hands-free voice loop controller
         self.reminder_watcher = ReminderWatcher(
@@ -120,6 +121,7 @@ class MainWindow(QMainWindow):
         self._telemetry_timer.start(3000)
 
         # Initial load
+        self.task_panel.load_history(self.assistant.memory.get_recent_tasks(limit=15))
         self._refresh_telemetry_async()
         self._refresh_ai_and_voices_async()
         self._refresh_reminders_ui()
@@ -140,7 +142,6 @@ class MainWindow(QMainWindow):
         self.bridge.recognized_text.connect(self.dashboard.set_recognized_text)
         self.bridge.stt_ready.connect(self._on_stt_text)
         self.bridge.ai_status_ready.connect(self._on_ai_status)
-        self.bridge.voices_ready.connect(self.settings_panel.populate_windows_voices)
         self.bridge.pull_progress.connect(self.settings_panel.set_pull_progress)
         self.bridge.telemetry_ready.connect(self.dashboard.update_telemetry)
         self.bridge.reminder_due.connect(self._on_reminder_due)
@@ -164,7 +165,6 @@ class MainWindow(QMainWindow):
 
         self.settings_panel.refresh_models_btn.clicked.connect(self._refresh_ai_and_voices_async)
         self.settings_panel.pull_model_requested.connect(self._pull_model_async)
-        self.settings_panel.download_piper_requested.connect(self._download_piper_async)
         self.settings_panel.test_voice_requested.connect(self._test_voice_async)
         self.settings_panel.settings_changed.connect(self._on_settings_saved)
         self.settings_panel.retry_gpu_requested.connect(self._retry_gpu_async)
@@ -305,8 +305,6 @@ class MainWindow(QMainWindow):
             status = self.assistant.model_manager.check_status()
             active = self.assistant.model_manager.resolve_model("main")
             self.bridge.ai_status_ready.emit(status["running"], active, status["installed_models"])
-            voices = self.assistant.tts.list_windows_voices()
-            self.bridge.voices_ready.emit(voices)
 
         threading.Thread(target=_job, daemon=True).start()
 
@@ -330,20 +328,9 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def _download_piper_async(self, voice_name: str) -> None:
-        def _job():
-            self.bridge.system_notice.emit(f"Downloading Piper Telugu voice '{voice_name}' (~60 MB)...")
-            path = self.assistant.tts.ensure_piper_voice(voice_name)
-            if path:
-                self.bridge.system_notice.emit(f"Piper voice '{voice_name}' ready at {path}")
-            else:
-                self.bridge.system_notice.emit(f"Failed to download Piper voice '{voice_name}'.")
-
-        threading.Thread(target=_job, daemon=True).start()
-
     def _test_voice_async(self) -> None:
-        sample = "Sure, Downloads folder scan చేస్తున్నాను. Unnecessary files verify చేసి మీకు list చూపిస్తాను."
-        self.chat_panel.append_message("assistant", f"[Voice Test] {sample}")
+        sample = "Hello! Sure, Downloads folder scan చేస్తున్నాను. Everything is verified and ready."
+        self.chat_panel.append_message("assistant", f"[Voice Test - te-IN-MohanNeural] {sample}")
         self.assistant.tts.speak(sample, blocking=False)
 
     def _refresh_reminders_ui(self) -> None:

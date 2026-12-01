@@ -86,11 +86,12 @@ class MemoryManager:
     def search_memories(self, query: str = "", limit: int = 20) -> list[MemoryItem]:
         with self.db._lock, self.db.connect() as conn:
             if query.strip():
-                like = f"%{query.strip()}%"
+                escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{escaped}%"
                 rows = conn.execute(
                     """
                     SELECT * FROM memories
-                    WHERE content LIKE ? OR category LIKE ? OR tags LIKE ?
+                    WHERE content LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
                     ORDER BY updated_at DESC LIMIT ?
                     """,
                     (like, like, like, limit),
@@ -169,4 +170,32 @@ class MemoryManager:
         if memories:
             mem_lines = [f"- [{m.category}] {m.content}" for m in memories]
             parts.append("Saved Memories:\n" + "\n".join(mem_lines))
+        return "\n".join(parts)
+
+    def build_relevant_context(self, query: str = "", active_app: str = "", max_items: int = 5) -> str:
+        """Select preferences & memories relevant to the current request/app instead of dumping all rows."""
+        prefs = self.get_all_preferences()
+        all_mem = self.search_memories(limit=30)
+        tokens = {t for t in re.findall(r"[a-z0-9_]+", f"{query} {active_app}".lower()) if len(t) >= 3}
+
+        scored: list[tuple[int, MemoryItem]] = []
+        for idx, m in enumerate(all_mem):
+            hay = f"{m.category} {m.content} {m.tags}".lower()
+            overlap = sum(2 for tok in tokens if tok in hay)
+            recency_bonus = 1 if idx < 3 else 0
+            if overlap > 0 or recency_bonus > 0:
+                scored.append((overlap + recency_bonus, m))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        chosen = [m for _, m in scored[:max_items]]
+
+        parts: list[str] = []
+        if prefs:
+            rel_prefs = {
+                k: v for k, v in prefs.items()
+                if not tokens or any(tok in k.lower() or tok in v.lower() for tok in tokens)
+            } or dict(list(prefs.items())[:6])
+            parts.append("Preferences: " + ", ".join(f"{k}={v}" for k, v in rel_prefs.items()))
+        if chosen:
+            parts.append("Memories:\n" + "\n".join(f"- [{m.category}] {m.content}" for m in chosen))
         return "\n".join(parts)

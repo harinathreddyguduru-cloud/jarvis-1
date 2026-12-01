@@ -40,6 +40,7 @@ KNOWN_LOCATIONS = (
 
 CONTEXT_PARENT_PHRASES = (
     "inside it", "inside that", "inside this", "in it", "in that",
+    "in there", "over there", "there",
     "daantlo", "dantlo", "andulo", "daani lo", "dani lo", "loపల", "లొపల",
 )
 
@@ -67,7 +68,7 @@ def _strip_quotes(val: str) -> str:
 
 def _extract_location(text: str) -> tuple[str, bool]:
     low = text.lower()
-    if any(p in low for p in CONTEXT_PARENT_PHRASES):
+    if any(re.search(rf"\b{re.escape(p)}\b", low) for p in CONTEXT_PARENT_PHRASES):
         return "current", True
     # Pattern: "<loc> lo" (Telugu) or "on/in/to/at <loc>" (English)
     for loc in KNOWN_LOCATIONS:
@@ -206,6 +207,13 @@ def parse_structured_intent(
             ],
         )
 
+    # Compound multi-step or unfamiliar/complex agentic instructions -> delegate to iterative AgentRuntime!
+    if re.search(
+        r"\b(and\s+then|after\s+that|thereafter|step\s+by\s+step|powerpoint|presentation|"
+        r"add\s+a\s+slide|export\s+it|fix\s+the\s+bug|debug\s+|troubleshoot\s+.+and)\b",
+        clow,
+    ):
+        return IntentParseResult(handled=False, language_style=lang_style)
     # -1. Context-aware follow-up: "Summarize what you found" / "Summarize that"
     if re.search(r"\b(summarize|summary|tldr)\b", clow) and re.search(
         r"\b(what you found|found|results|that|it|search|news|article|page|cheppu)\b",
@@ -758,7 +766,7 @@ def parse_structured_intent(
 
         invalid_names = {
             "create", "make", "new", "cheyyi", "chey", "cheyyandi", "pettu",
-            "it", "that", "this", "idhi", "adhi", "inside", "folder", "directory",
+            "it", "that", "this", "there", "here", "idhi", "adhi", "inside", "folder", "directory",
             "dir", "file", "text", "document", "named", "called", "name", "a", "an", "the", "oka",
             "lo", "on", "in", "into", "at", "desktop", "documents", "downloads",
             "pictures", "videos", "music",
@@ -782,7 +790,7 @@ def parse_structured_intent(
         if not name:
             # Fallback token extraction removing known keywords & location
             stripped = re.sub(
-                r"\b(create|make|new|a|an|the|oka|lo|on|in|inside|into|at|named|called|text file|text|document|folder|directory|file|cheyyi|chey|cheyyandi|pettu|please|inside it|inside that|it|that|this)\b",
+                r"\b(create|make|new|a|an|the|oka|lo|on|in|inside|into|at|named|called|text file|text|document|folder|directory|file|cheyyi|chey|cheyyandi|pettu|please|inside it|inside that|in there|there|here|it|that|this)\b",
                 " ",
                 cleaned_nopunct,
                 flags=re.I,
@@ -794,6 +802,9 @@ def parse_structured_intent(
         if not name and target_kind == "file" and loc_explicit:
             # Handle natural follow-up like "Create a text file inside it." when no explicit name given
             name = "notes.txt"
+        elif not name and target_kind == "folder" and loc_explicit:
+            # Handle natural follow-up like "Create a folder there."
+            name = "New Folder"
 
         if name:
             if target_kind == "folder":
