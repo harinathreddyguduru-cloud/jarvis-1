@@ -193,10 +193,15 @@ class BrowserController:
             matches.append(item)
         return matches[0] if matches else None
 
-    def observe_live_state(self, preferred_browser: str = "", inspect_uia: bool = True) -> dict[str, Any]:
+    def observe_live_state(
+        self,
+        preferred_browser: str = "",
+        inspect_uia: bool = True,
+        allow_fallback: bool = True,
+    ) -> dict[str, Any]:
         """Inspect actual running browser window, title, active tab URL, and tab titles."""
         found = self.find_browser_window(preferred_browser)
-        if found is None and preferred_browser:
+        if found is None and preferred_browser and allow_fallback:
             found = self.find_browser_window("")
         if found is None:
             self.active_hwnd = 0
@@ -304,9 +309,13 @@ class BrowserController:
         if not decision.approved:
             return BrowserActionResult(ok=False, browser=b_name, message=decision.reason)
 
-        # Check whether browser window already exists and can be reused!
-        obs = self.observe_live_state(preferred_browser=b_name, inspect_uia=True)
-        if obs["open"] and not new_window and (not browser or obs["browser"] == b_name):
+        # Check whether target browser window already exists and can be reused!
+        obs = self.observe_live_state(
+            preferred_browser=b_name,
+            inspect_uia=True,
+            allow_fallback=not bool(browser.strip()),
+        )
+        if obs["open"] and not new_window and (not browser.strip() or obs["browser"] == b_name):
             hwnd = obs["hwnd"]
             cur_site = obs["site"]
             cur_url = obs["url"]
@@ -367,15 +376,15 @@ class BrowserController:
                 self.active_url = target_url
                 self.active_site = _infer_site_from_url_or_title(target_url, "")
                 self.history.append(target_url)
-            self.observe_live_state(preferred_browser=b_name, inspect_uia=True)
+            self.observe_live_state(preferred_browser=b_name, inspect_uia=True, allow_fallback=False)
             return BrowserActionResult(
                 ok=ver.ok,
                 browser=b_name,
                 final_url=self.active_url or target_url,
-                title=self.active_title,
+                title=self.active_title or b_name.title(),
                 site=self.active_site,
                 reused=False,
-                message=ver.message if ver.ok else f"Launched {b_name}, process check inconclusive.",
+                message=(f"Launched {b_name.title()} cleanly ({ver.message})." if ver.ok else f"Launched {b_name}, process check inconclusive."),
             )
         except Exception as exc:
             return BrowserActionResult(ok=False, browser=b_name, message=f"Failed to launch {b_name}: {exc}")
@@ -545,11 +554,15 @@ class BrowserController:
             )
 
         # Observe live browser session BEFORE deciding where and how to search!
-        obs = self.observe_live_state(preferred_browser=b_name, inspect_uia=True)
+        obs = self.observe_live_state(
+            preferred_browser=b_name,
+            inspect_uia=True,
+            allow_fallback=not bool(browser.strip()),
+        )
         effective_site = (site_hint or "").strip().lower()
         if not effective_site and obs["open"] and obs["site"] in SITE_SEARCH_PATTERNS and obs["site"] not in ("bing", "brave", "google"):
             effective_site = obs["site"]
-        elif not effective_site and self.active_site in ("youtube", "github", "wikipedia", "amazon", "reddit", "stackoverflow"):
+        elif not effective_site and (not self.active_browser or self.active_browser == b_name) and self.active_site in ("youtube", "github", "wikipedia", "amazon", "reddit", "stackoverflow"):
             effective_site = self.active_site
 
         if effective_site in SITE_SEARCH_PATTERNS:
@@ -564,7 +577,7 @@ class BrowserController:
 
         reused = False
         if open_in_visible_browser:
-            if obs["open"]:
+            if obs["open"] and (not browser.strip() or obs["browser"] == b_name):
                 reused = self._navigate_in_existing_window(obs["hwnd"], visible_search_url, new_tab=new_tab)
             else:
                 try:

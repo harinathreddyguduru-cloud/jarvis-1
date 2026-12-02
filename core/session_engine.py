@@ -602,7 +602,7 @@ class ContinuousSessionEngine:
                     {"role": "user", "content": ctx_block},
                 ],
                 temperature=0.1,
-                num_ctx=4096,
+                num_ctx=int(model_manager.settings.get("ai.max_context_tokens", 8192)),
                 num_predict=140,
                 keep_alive=str(model_manager.settings.get("ai.keep_alive", "3m")),
                 format_json=True,

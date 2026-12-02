@@ -202,7 +202,11 @@ class TaskPanel(QFrame):
             ver = next((s.verification for s in reversed(task.steps) if s.verification), "")
             self.verify_lbl.setText(f"Verification: {ver or task.error or '--'}")
 
-        last_err = task.error or next((s.error for s in reversed(task.steps) if s.error), "")
+        last_err = task.error or (
+            next((s.error for s in reversed(task.steps) if s.error), "")
+            if (task.status == TaskStatus.FAILED or (task.steps and task.steps[-1].status == StepStatus.FAILED))
+            else ""
+        )
         if last_err:
             self.error_lbl.setText(f"Error: {last_err[:160]}")
             self.error_lbl.show()

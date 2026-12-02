@@ -246,3 +246,132 @@ def test_cross_session_goal_and_artifact_continuity(tmp_path: Path):
     resolved = a2.working_memory.resolve_artifact_reference("what you just created")
     assert resolved is not None
     assert Path(resolved["path"]) == note
+
+
+def test_phase3_performance_stability_and_verification_repairs(tmp_path: Path):
+    import os
+    from PySide6.QtWidgets import QApplication
+    import automation.windows_control as win_ctrl
+    from automation.browser_control import BrowserActionResult
+    from core.task_manager import TaskStep
+    from core.verification import ActionVerificationStatus, verify_tool_outcome
+    from ui.task_panel import TaskPanel
+
+    a = _make_phase3_assistant(tmp_path)
+
+    # 1. Conversational mode passes structured _REPLY_JSON_SCHEMA and extracts JSON reply cleanly
+    seen_chat_kwargs: list[dict] = []
+
+    def _capture_chat(**kwargs):
+        seen_chat_kwargs.append(kwargs)
+        return '{"reply": "Nenu bagunnanu! Cheppandi, em help cheyyanu?"}'
+
+    with patch.object(a.model_manager, "resolve_model", return_value="qwen3:4b"), \
+         patch.object(a.model_manager, "prepare_model"), \
+         patch.object(a.model_manager.client, "chat", side_effect=_capture_chat):
+        rep = a.cognitive.generate_conversational_reply("Hi Jarvis, ela unnav?", "telugu_english_mix", "telugu_english_mix")
+        assert rep == "Nenu bagunnanu! Cheppandi, em help cheyyanu?"
+        assert seen_chat_kwargs and seen_chat_kwargs[0].get("format_schema") is not None
+        assert seen_chat_kwargs[0].get("num_ctx") == int(a.settings.get("ai.max_context_tokens", 8192))
+
+    # 2. _classify_with_llm uses the exact same num_ctx as CognitiveEngine (no 4096 vs 8192 KV thrash)
+    seen_cls_kwargs: list[dict] = []
+
+    def _cls_chat(**kwargs):
+        seen_cls_kwargs.append(kwargs)
+        return '{"classification": "NEW_TASK", "updated_goal": "Check system volume", "reason": "OS query"}'
+
+    t_prev = a.task_manager.create_task("Open browser")
+    t_prev.steps.append(TaskStep(index=0, title="Open", tool="browser_open", status=StepStatus.DONE))
+    t_prev.status = TaskStatus.COMPLETED
+    a.working_memory.start_new_goal(t_prev.task_id, "Open browser")
+    with patch.object(a.model_manager, "resolve_model", return_value="qwen3:4b"), \
+         patch.object(a.model_manager.client, "chat", side_effect=_cls_chat):
+        cls_res = a.session.classify_turn(
+            "What is my current speaker volume?",
+            active_task=t_prev,
+            working_memory=a.working_memory,
+            model_manager=a.model_manager,
+        )
+        assert cls_res.classification == "NEW_TASK"
+        assert seen_cls_kwargs and seen_cls_kwargs[0].get("num_ctx") == int(a.settings.get("ai.max_context_tokens", 8192))
+
+    # 3. Browser isolation: requesting Edge while Brave is open must NOT silently focus/reuse Brave
+    with patch.object(
+        a.browser,
+        "find_browser_window",
+        side_effect=lambda b="": None if b.strip().lower() == "edge" else ("brave", 12345, "Google - Brave"),
+    ):
+        obs_edge = a.browser.observe_live_state(preferred_browser="edge", inspect_uia=False, allow_fallback=False)
+        assert obs_edge["open"] is False
+
+    # 4. Verification catches browser mismatch, missing requested destination domain, and accepts OS reads
+    bad_browser = verify_tool_outcome(
+        "browser_open",
+        {"browser": "brave"},
+        True,
+        "Focused Brave",
+        data=BrowserActionResult(ok=True, browser="brave", title="Google"),
+        verification_text="Focused existing Brave window",
+        goal_text="edge open cheyyi",
+    )
+    assert bad_browser.status == ActionVerificationStatus.FAILED
+
+    missing_site = verify_tool_outcome(
+        "browser_open",
+        {"browser": "edge", "url": ""},
+        True,
+        "Launched Edge",
+        data=BrowserActionResult(ok=True, browser="edge", final_url="", title="Edge"),
+        verification_text="Launched Edge cleanly",
+        goal_text="youtube.com open cheyyi Edge lo",
+    )
+    assert missing_site.status == ActionVerificationStatus.FAILED
+
+    vol_ok = verify_tool_outcome(
+        "system_setting_get",
+        {"setting": "audio"},
+        True,
+        "System volume is 16% (unmuted).",
+        verification_text="System volume is 16% (unmuted).",
+    )
+    assert vol_ok.status == ActionVerificationStatus.VERIFIED
+
+    # 5. list_visible_windows survives transient Win32 EnumWindows exceptions gracefully
+    with patch.object(win_ctrl.win32gui, "EnumWindows", side_effect=OSError(158, "segment unlocked")):
+        assert win_ctrl.list_visible_windows() == []
+
+    # 6. Follow-up CONTINUE turn does NOT short-circuit on prior turn's completed observation & updates TaskPanel goal cleanly
+    observed_follow_prompts: list[str] = []
+
+    def _followup_chat(**kwargs):
+        msgs = kwargs.get("messages", [])
+        sys_txt = msgs[0]["content"] if msgs else ""
+        observed_follow_prompts.append(sys_txt)
+        n = len(observed_follow_prompts)
+        if n == 1:
+            return '{"classification":"CONTINUE","updated_goal":"Inspect workspace folder","reason":"follow-up"}'
+        if n == 2:
+            assert "CRITICAL: Check whether ALL parts" not in sys_txt
+            return json.dumps({
+                "action": "call_tool",
+                "title": "Inspect workspace directory",
+                "tool": "folder_inspect",
+                "args": {"folder": str(tmp_path), "recursive": False},
+            })
+        return json.dumps({"action": "finish", "reply": "Inspected workspace folder cleanly."})
+
+    with patch.object(a.model_manager, "resolve_model", return_value="qwen3:4b"), \
+         patch.object(a.model_manager, "prepare_model"), \
+         patch.object(a.model_manager.client, "chat", side_effect=_followup_chat):
+        t_follow = a.handle_user_message("Check what is inside this folder next.")
+        assert t_follow.task_id == t_prev.task_id
+        assert t_follow.user_request == "Inspect workspace folder"
+        assert any(s.tool == "folder_inspect" for s in t_follow.steps)
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+        panel = TaskPanel()
+        panel.update_task(t_follow)
+        assert "Inspect workspace folder" in panel.request_lbl.text()
+        assert panel.error_lbl.isHidden()

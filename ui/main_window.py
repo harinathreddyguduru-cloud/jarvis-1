@@ -135,10 +135,10 @@ class MainWindow(QMainWindow):
 
         self.voice_controller.start(start_mic_stream=(os.environ.get("QT_QPA_PLATFORM") != "offscreen"))
 
-        # Telemetry refresh timer (every 3s)
+        # Telemetry refresh timer (every 5s to keep CPU overhead negligible during LLM inference)
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.timeout.connect(self._refresh_telemetry_async)
-        self._telemetry_timer.start(3000)
+        self._telemetry_timer.start(5000)
 
         # Initial load
         self.task_panel.load_history(self.assistant.memory.get_recent_tasks(limit=15))

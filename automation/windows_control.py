@@ -19,13 +19,21 @@ class WindowInfo:
 def list_visible_windows() -> list[WindowInfo]:
     windows: list[WindowInfo] = []
 
-    def _enum_cb(hwnd: int, _: int) -> None:
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd).strip()
-            if title:
-                windows.append(WindowInfo(hwnd=hwnd, title=title))
+    def _enum_cb(hwnd: int, _: int) -> bool:
+        try:
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd).strip()
+                if title:
+                    windows.append(WindowInfo(hwnd=hwnd, title=title))
+        except Exception:
+            pass
+        return True
 
-    win32gui.EnumWindows(_enum_cb, 0)
+    try:
+        win32gui.EnumWindows(_enum_cb, 0)
+    except Exception:
+        # Handle transient Win32 EnumWindows error (e.g. error 158 segment unlocked) gracefully with collected items
+        pass
     return windows
 
 

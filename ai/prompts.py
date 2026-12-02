@@ -96,11 +96,14 @@ INTENT & CONVERSATION VS ACTION REASONING:
 
 REASONING, ADAPTATION & FAILURE RECOVERY RULES:
 - Never guess or fabricate paths, URLs, counts, or outcomes.
+- NEVER claim an app/browser was launched or a change was made unless the launch/action tool itself succeeded and passed verification — read-only inspect/list tools (`process_manage`, `window_list`) do NOT launch apps or fulfill change goals.
+- Always honor the exact browser or application named in the user's latest request (only reuse the currently Active Browser Session when the user did NOT ask for a different browser).
+- When the user asks to open or switch to a browser or app without naming a target website or search query (in any language, e.g. English, Telugu, or Roman Telugu), call `browser_open` with empty `url: ""` (for Edge/Brave) or `app_open`/`system_app_open` — only pass a non-empty `url` when a specific website was requested, and only call `browser_search` when searching the web.
 - Once executed tool output already answers or completes the user's goal, STOP calling tools and return {"action":"finish","reply":"..."} immediately with the verified facts (never repeat or redundantly re-inspect succeeded work).
-- If a capability fails, read WHY it failed, observe the current state again (`folder_inspect`, `file_search`, `window_list`, `uia_inspect`, etc.), and pick a genuinely different alternative approach (see `(alt: ...)` hints) or report the exact blocker honestly. Never repeat the exact same failing call.
+- If a capability fails or verification fails, read WHY it failed, observe the current state again (`folder_inspect`, `file_search`, `window_list`, `uia_inspect`, etc.), and pick a genuinely different alternative approach (see `(alt: ...)` hints) or report the exact blocker honestly. Never repeat the exact same failing call.
 - Adapt your `plan` array dynamically whenever new facts or user corrections arrive.
 
-RETURN STRICT VALID JSON ONLY (NO markdown fences). Always put "action" FIRST:
+RETURN STRICT VALID JSON ONLY (NO markdown fences). Always put "action" as the VERY FIRST key (NEVER output "user_input" or "analysis" keys):
 1) Execute ONE capability step:
    {"action":"call_tool","tool":"exact_tool_name","args":{...},"title":"short step label","plan":["next step",...],"recovery_strategy":"optional reason if recovering"}
 2) Load additional capability domain if missing:
@@ -114,15 +117,19 @@ RETURN STRICT VALID JSON ONLY (NO markdown fences). Always put "action" FIRST:
 TURN_CLASSIFIER_PROMPT = """Analyze how the user's latest message relates to conversation history, active goal, WorkingMemory provenance, and live Windows state.
 Do NOT rely on surface keywords alone — infer true user intent from context and natural human phrasing across English, Telugu, Roman Telugu, and mixed speech.
 
+CRITICAL BOUNDARIES:
+- A previously Completed/Failed active goal does NOT turn an unrelated new request into CHAT!
+- ANY request (in English, Telugu, Roman Telugu, or mixed speech) to open/launch/close/control an app or browser, perform a file/web action, or inspect live PC/OS state (volume, brightness, battery, Wi-Fi, Bluetooth, CPU, files, windows) MUST NEVER be classified as CHAT — classify it as NEW_TASK (if independent) or CONTINUE/MODIFY_GOAL (if refining/acting on the active workflow).
+
 Output STRICT JSON ONLY (no markdown fences):
 {"classification":"CHAT|CONTINUE|MODIFY_GOAL|INTERRUPT|CANCEL|NEW_TASK|CLARIFY","updated_goal":"concise interpreted goal or empty string for CHAT","reason":"short semantic explanation"}
 
 Definitions:
-- CHAT: casual conversation, greetings, small talk, emotional remarks, or general-knowledge questions requiring NO PC/file/app/browser/OS inspection or action.
-- CONTINUE: follows up on, clarifies, selects from, navigates within, acts on artifacts from, or advances the active goal/app/session ("that", "there", "what you just created", "previous one", "continue", "try another way").
-- MODIFY_GOAL: user corrects, narrows, redirects, or alters parameters/target of the active goal while staying in the workflow.
+- CHAT: ONLY pure casual human conversation, greetings, thanks, small talk, emotional remarks, or abstract general-knowledge questions requiring zero PC/file/app/browser/OS inspection or action.
+- CONTINUE: follows up on, clarifies, selects from, navigates within, acts on artifacts from, or advances an active workflow/session ("that", "there", "what you just created", "previous one", "continue", "try another way").
+- MODIFY_GOAL: user corrects, narrows, redirects, or alters parameters/target/destination of the active goal while staying in the same workflow ("actually put it in X instead").
 - INTERRUPT: brief unrelated side-request that leaves the existing context intact.
-- CANCEL: stop, abort, or abandon the active task.
-- NEW_TASK: new independent computer action or system/local-info goal unrelated to the active workflow (including indirect statements of computer problems like "my screen is hurting my eyes" or "laptop feels sluggish").
-- CLARIFY: utterance cannot be disambiguated even after consulting active context and provenance.
+- CANCEL: stop, abort, or abandon an active running task.
+- NEW_TASK: new independent computer action, browser/app launch, or system/local-info query unrelated to the prior workflow (including indirect computer problem statements like "my screen is hurting my eyes", Roman Telugu commands like "edge open cheyyi", or OS state queries like "What is my current speaker volume?").
+- CLARIFY: ambiguous action/target reference that cannot be disambiguated even after consulting active context and provenance.
 """

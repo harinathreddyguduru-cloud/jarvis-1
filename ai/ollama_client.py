@@ -146,6 +146,7 @@ class OllamaClient:
         num_predict: int = 512,
         keep_alive: str = "3m",
         format_json: bool = False,
+        format_schema: dict[str, Any] | None = None,
         think: bool | None = None,
         num_gpu: int | None = None,
         gpu_manager=None,
@@ -166,11 +167,12 @@ class OllamaClient:
         use_stream = cancel_event is not None
         req_messages = [dict(m) for m in messages]
         # On installed Ollama + Qwen3:
-        # - For free-text replies (format_json=False), top-level think=false leaks raw <think> text
+        # - For free-text replies (format_json=False and no format_schema), top-level think=false leaks raw <think> text
         #   into message.content; using /no_think without think=false keeps thinking separate.
-        # - For JSON mode (format_json=True), think=false + format=json yields immediate valid JSON.
+        # - For JSON/schema mode, think=false + format yields immediate structured JSON without CoT loops.
         is_qwen3 = "qwen3" in model.lower()
-        if think is False and is_qwen3 and not format_json and req_messages:
+        is_structured = bool(format_json or format_schema is not None)
+        if think is False and is_qwen3 and not is_structured and req_messages:
             for idx in range(len(req_messages) - 1, -1, -1):
                 if req_messages[idx].get("role") in ("user", "system"):
                     txt = str(req_messages[idx].get("content", ""))
@@ -185,9 +187,11 @@ class OllamaClient:
             "keep_alive": keep_alive,
             "options": options,
         }
-        if format_json:
+        if format_schema is not None:
+            payload["format"] = format_schema
+        elif format_json:
             payload["format"] = "json"
-        if is_qwen3 and (think is True or (think is False and format_json)):
+        if is_qwen3 and (think is True or (think is False and is_structured)):
             payload["think"] = think
 
         if gpu_manager is not None:
@@ -229,8 +233,11 @@ class OllamaClient:
             if not req_copy.get("stream"):
                 with httpx.Client(timeout=self.timeout) as client:
                     resp = client.post(f"{self.base_url}/api/chat", json=req_copy)
-                    if resp.status_code == 400 and "think" in req_copy:
-                        req_copy.pop("think", None)
+                    if resp.status_code == 400 and (isinstance(req_copy.get("format"), dict) or "think" in req_copy):
+                        if isinstance(req_copy.get("format"), dict):
+                            req_copy["format"] = "json"
+                        else:
+                            req_copy.pop("think", None)
                         resp = client.post(f"{self.base_url}/api/chat", json=req_copy)
                     resp.raise_for_status()
                     data = resp.json()
@@ -240,7 +247,10 @@ class OllamaClient:
             # Streaming path enables rapid cancellation between token chunks without nested streams
             out, retry_no_think = _read_stream(req_copy)
             if retry_no_think:
-                req_copy.pop("think", None)
+                if isinstance(req_copy.get("format"), dict):
+                    req_copy["format"] = "json"
+                else:
+                    req_copy.pop("think", None)
                 out, _ = _read_stream(req_copy)
             return _strip_thinking_tags(out)
 

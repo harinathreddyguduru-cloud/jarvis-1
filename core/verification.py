@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -181,6 +182,7 @@ def verify_tool_outcome(
     summary: str,
     data: Any = None,
     verification_text: str = "",
+    goal_text: str = "",
 ) -> ActionVerificationReport:
     """
     Distinguish Action verified / Action executed / Action attempted / Action failed / Verification unavailable
@@ -282,6 +284,13 @@ def verify_tool_outcome(
         )
 
     if tool_name in ("app_open", "system_app_open", "app_close", "window_manage", "window_focus"):
+        nested_ver = getattr(data, "verification", None) if data is not None else None
+        if nested_ver is not None and getattr(nested_ver, "ok", True) is False:
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.FAILED,
+                verified=False,
+                message=getattr(nested_ver, "message", "") or verification_text or f"{tool_name} failed post-check.",
+            )
         return ActionVerificationReport(
             status=ActionVerificationStatus.VERIFIED,
             verified=True,
@@ -289,6 +298,12 @@ def verify_tool_outcome(
         )
 
     if tool_name in ("system_setting_get", "system_setting_set"):
+        if tool_name == "system_setting_get" and ok and (summary.strip() or data is not None):
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.VERIFIED,
+                verified=True,
+                message=verification_text or summary.splitlines()[0],
+            )
         verified_flag = "verified" in (verification_text or "").lower()
         return ActionVerificationReport(
             status=ActionVerificationStatus.VERIFIED if verified_flag else ActionVerificationStatus.EXECUTED,
@@ -297,13 +312,40 @@ def verify_tool_outcome(
         )
 
     if tool_name in ("browser_open", "browser_search", "browser_select_result", "browser_back", "browser_read"):
+        req_browser = str(args.get("browser") or "").strip().lower()
+        actual_browser = str(getattr(data, "browser", "") or "").strip().lower() if data is not None else ""
+        if req_browser and actual_browser and req_browser != actual_browser:
+            return ActionVerificationReport(
+                status=ActionVerificationStatus.FAILED,
+                verified=False,
+                message=f"Browser mismatch: requested '{req_browser}', but acted on '{actual_browser}'.",
+            )
+        if goal_text and actual_browser:
+            gl = goal_text.lower()
+            named_browsers = [b for b in ("edge", "brave", "chrome") if re.search(rf"\b{b}\b", gl)]
+            if len(named_browsers) == 1 and named_browsers[0] != actual_browser:
+                return ActionVerificationReport(
+                    status=ActionVerificationStatus.FAILED,
+                    verified=False,
+                    message=f"Goal requested '{named_browsers[0]}', but browser action targeted '{actual_browser}'.",
+                )
         hits_count = len(getattr(data, "hits", []) or []) if data is not None else 0
         final_url = str(getattr(data, "final_url", "") or "") if data is not None else ""
-        if hits_count > 0 or final_url:
+        title = str(getattr(data, "title", "") or "") if data is not None else ""
+        if tool_name == "browser_open" and goal_text:
+            domains = re.findall(r"\b([a-z0-9-]+\.(?:com|org|net|io|dev|in|edu|gov))\b", goal_text.lower())
+            if domains and domains[0] not in final_url.lower() and domains[0] not in str(args.get("url") or "").lower():
+                return ActionVerificationReport(
+                    status=ActionVerificationStatus.FAILED,
+                    verified=False,
+                    message=f"Goal requested navigating to '{domains[0]}', but browser_open was called without navigating there (url={final_url or args.get('url') or 'empty'}).",
+                )
+        ver_low = (verification_text or "").lower()
+        if hits_count > 0 or final_url or title or (actual_browser and any(k in ver_low for k in ("launched", "focused", "opened", "running"))):
             return ActionVerificationReport(
                 status=ActionVerificationStatus.VERIFIED,
                 verified=True,
-                message=verification_text or f"Browser state verified ({final_url or f'{hits_count} hits'}).",
+                message=verification_text or f"Browser state verified ({final_url or title or actual_browser}).",
             )
         return ActionVerificationReport(
             status=ActionVerificationStatus.EXECUTED,

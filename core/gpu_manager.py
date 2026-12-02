@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -55,6 +56,7 @@ class GpuManager:
         self._registered_dll_dirs: set[str] = set()
         self._notice_callbacks: list[Callable[[str], None]] = []
         self._snapshot = GpuSnapshot()
+        self._last_telemetry_ts: float = 0.0
         self.probe_startup()
 
     def subscribe_notices(self, cb: Callable[[str], None]) -> None:
@@ -222,8 +224,10 @@ class GpuManager:
 
     def get_snapshot(self, refresh_telemetry: bool = False) -> GpuSnapshot:
         with self._lock:
-            if refresh_telemetry and self._snapshot.gpu_present:
+            now = time.monotonic()
+            if refresh_telemetry and self._snapshot.gpu_present and (now - self._last_telemetry_ts) >= 2.0:
                 present, name, v_used, v_tot, util, _ = self._query_nvidia_smi()
+                self._last_telemetry_ts = now
                 if present:
                     self._snapshot.gpu_name = name
                     self._snapshot.vram_used_mb = v_used

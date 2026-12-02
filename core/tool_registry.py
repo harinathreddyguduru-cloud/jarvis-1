@@ -140,9 +140,9 @@ _CAPABILITY_ENRICHMENTS: dict[str, dict[str, Any]] = {
         "alternatives": ["uia_click", "uia_set_text", "window_manage"],
     },
     "system_app_open": {
-        "purpose": "Launch built-in Windows tools and Settings pages (File Explorer, Settings sections, Task Manager, Terminal, Device Manager, Control Panel, Calculator, Notepad, etc.).",
+        "purpose": "Launch built-in Windows OS tools and Settings pages ONLY (File Explorer, Settings, Task Manager, Terminal, Device Manager, Control Panel, Calculator, Notepad — use browser_open for Edge/Brave).",
         "produces": ["window_state"],
-        "alternatives": ["app_open", "system_setting_set", "folder_open"],
+        "alternatives": ["app_open", "browser_open", "system_setting_set"],
     },
     "app_open": {
         "purpose": "Launch installed user applications by name.",
@@ -241,9 +241,10 @@ _CAPABILITY_ENRICHMENTS: dict[str, dict[str, Any]] = {
         "examples": ["tidy up a messy directory", "group photos and documents into subfolders"],
     },
     "browser_open": {
-        "purpose": "Open or focus Brave/Edge and navigate to a website or URL (reusing the active window).",
+        "purpose": "Open or focus Microsoft Edge or Brave browser window, and optionally navigate to a URL (leave url='' when simply opening/focusing the browser).",
         "produces": ["browser_state"],
         "alternatives": ["browser_search", "app_open", "browser_read"],
+        "examples": ["open Edge", "launch Brave browser", "open YouTube in Edge"],
     },
     "browser_search": {
         "purpose": "Perform a search in Brave/Edge, automatically staying within the active website/tab when appropriate.",
@@ -388,7 +389,7 @@ class ToolRegistry:
         extra_categories: set[str] | None = None,
         used_tools: list[str] | None = None,
         failed_tools: list[str] | None = None,
-        limit: int = 28,
+        limit: int = 18,
     ) -> list[ToolDefinition]:
         """
         Capability-driven discovery combining semantic descriptor scoring, active OS/session
@@ -549,7 +550,7 @@ class ToolRegistry:
                     f"{k}*" if k in t.required_params else k for k in t.parameters
                 )
                 risk = f"[{t.risk_level.value}] " if t.risk_level != RiskLevel.LOW else ""
-                summary = (t.purpose or t.description).split(".", 1)[0][:220]
+                summary = (t.purpose or t.description).split(".", 1)[0][:125]
                 alt_hint = f" (alt: {','.join(t.alternatives[:2])})" if t.alternatives else ""
                 lines.append(f"- {t.name}({params}): {risk}{summary}{alt_hint}")
 

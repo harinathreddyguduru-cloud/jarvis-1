@@ -18,7 +18,7 @@ from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStep, TaskStatus
 from core.tool_registry import ToolRegistry
-from core.verification import verify_tool_outcome
+from core.verification import ActionVerificationStatus, verify_tool_outcome
 from core.working_memory import WorkingMemoryManager
 from memory.conversation_manager import ConversationManager
 from memory.memory_manager import MemoryManager
@@ -200,6 +200,7 @@ class AgentRuntime:
         lang_style: str,
         budgeter: ContextBudgetManager,
         failed_tools: list[str] | None = None,
+        has_turn_actions: bool = False,
     ) -> CognitiveDecision:
         used_tools = [s.tool for s in task.steps if s.tool]
         return self.cognitive.decide_next_step(
@@ -214,6 +215,8 @@ class AgentRuntime:
             used_tools=used_tools,
             failed_tools=failed_tools,
             cancel_event=task.cancel_event,
+            turn_classification=getattr(task, "classification", ""),
+            has_turn_actions=has_turn_actions,
         )
 
     def run(
@@ -269,7 +272,16 @@ class AgentRuntime:
         queued_legacy_steps: list[dict[str, Any]] = []
         expand_count = 0
 
-        goal_for_prompt = self.working_memory.state.active_goal or user_text
+        if getattr(task, "classification", "") == "CONTINUE" and user_text.strip():
+            prev_goal = (self.working_memory.state.active_goal or "").strip()
+            goal_for_prompt = (
+                f"{user_text.strip()} (continuing context: {prev_goal})"
+                if prev_goal and prev_goal.lower() != user_text.strip().lower()
+                else user_text.strip()
+            )
+            self.working_memory.state.active_goal = user_text.strip()
+        else:
+            goal_for_prompt = self.working_memory.state.active_goal or user_text
 
         for iteration in range(1, max_iters + 1):
             if task.is_cancelled:
@@ -290,8 +302,11 @@ class AgentRuntime:
             if status_cb:
                 status_cb(f"Observing state (step {iteration}/{max_iters})...")
 
-            # 1. OBSERVE live OS state + sync working memory
-            live_state = self.session.refresh_from_os(inspect_browser_uia=True)
+            # 1. OBSERVE live OS state + sync working memory (reuse turn-entry snapshot on iter 1 if <0.75s old)
+            if iteration == 1 and self.session.state.observed_at > 0 and (time.monotonic() - self.session.state.observed_at) < 0.75:
+                live_state = self.session.state
+            else:
+                live_state = self.session.refresh_from_os(inspect_browser_uia=True)
             self.working_memory.sync_environment(live_state, self.session.context, self.session.browser)
 
             task.status = TaskStatus.PLANNING
@@ -308,6 +323,7 @@ class AgentRuntime:
                         decision = self._query_model_step(
                             model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter,
                             failed_tools=failed_tools_run,
+                            has_turn_actions=bool(tool_records),
                         )
                         queued_legacy_steps.clear()
                     except StopIteration:
@@ -322,6 +338,7 @@ class AgentRuntime:
                     decision = self._query_model_step(
                         model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter,
                         failed_tools=failed_tools_run,
+                        has_turn_actions=bool(tool_records),
                     )
                     if decision.queued_legacy_steps:
                         queued_legacy_steps = list(decision.queued_legacy_steps)
@@ -349,6 +366,8 @@ class AgentRuntime:
                 goal_for_prompt = decision.interpreted_goal
                 if task.classification in ("MODIFY_GOAL", "CONTINUE"):
                     self.working_memory.state.active_goal = goal_for_prompt
+                    if task.classification == "MODIFY_GOAL":
+                        task.user_request = goal_for_prompt
 
             # Handle expand_tools meta-action without burning task progress
             if decision.action == "expand_tools":
@@ -494,18 +513,21 @@ class AgentRuntime:
                 summary=res.summary,
                 data=res.data,
                 verification_text=res.verification,
+                goal_text=goal_for_prompt or user_text,
             )
 
-            result_status = "OK" if res.ok else "FAILED"
+            effective_ok = bool(res.ok) and ver.status != ActionVerificationStatus.FAILED
+            effective_summary = res.summary if effective_ok else (ver.message or res.summary)
+            result_status = "OK" if effective_ok else "FAILED"
             action_history.append((decision.tool, norm_args, result_status))
             self.last_action_history = list(action_history)
             executed_sigs.add(sig)
-            sig_last_status[sig] = (result_status, res.summary)
+            sig_last_status[sig] = (result_status, effective_summary)
 
-            step.result = res.summary
+            step.result = effective_summary
             step.verification_status = ver.status.value
             step.verification = f"[{ver.status.value}] {ver.message}"
-            if res.ok:
+            if effective_ok:
                 step.status = StepStatus.DONE
                 consecutive_failures = 0
                 no_progress_failures = 0
@@ -514,15 +536,15 @@ class AgentRuntime:
                     succeeded_readonly_tools.add(decision.tool)
             else:
                 step.status = StepStatus.FAILED
-                step.error = res.summary
+                step.error = effective_summary
                 consecutive_failures += 1
 
-            tool_records.append((decision.tool, res.ok, res.data, res.summary))
+            tool_records.append((decision.tool, effective_ok, res.data, effective_summary))
             self.working_memory.record_action(
                 tool=decision.tool,
                 args=decision.args,
-                ok=res.ok,
-                summary=res.summary,
+                ok=effective_ok,
+                summary=effective_summary,
                 verification_status=ver.status.value,
                 verification_detail=ver.message,
                 data=res.data,
@@ -530,21 +552,21 @@ class AgentRuntime:
             post_state = self.session.refresh_from_os(inspect_browser_uia=False)
             self.working_memory.sync_environment(post_state, self.session.context, self.session.browser)
             new_fp = self._state_fingerprint()
-            state_progressed = (new_fp != prev_state_fp) or res.ok
+            state_progressed = (new_fp != prev_state_fp) or effective_ok
             prev_state_fp = new_fp
 
-            if not res.ok:
+            if not effective_ok:
                 if decision.tool not in failed_tools_run:
                     failed_tools_run.append(decision.tool)
                 no_progress_failures = 1 if (state_progressed and no_progress_failures == 0) else (no_progress_failures + 1)
                 extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
-                for alt_td in self.tool_registry.get_recovery_alternatives(decision.tool, res.summary):
+                for alt_td in self.tool_registry.get_recovery_alternatives(decision.tool, effective_summary):
                     extra_categories.add(alt_td.category)
                 if no_progress_failures >= 2 or consecutive_failures >= 2:
                     if self_correction_retries >= 1:
                         blocker = (
                             f"Stopped after repeated failures without state progress on '{decision.tool}': "
-                            f"{clip_text(res.summary, 240, tail_keep=0)}"
+                            f"{clip_text(effective_summary, 240, tail_keep=0)}"
                         )
                         return self._finish_incomplete(
                             task,
@@ -555,9 +577,9 @@ class AgentRuntime:
                             force_failed=True,
                         )
                     self_correction_retries += 1
-                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, res.summary, is_second_failure=True)
+                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, effective_summary, is_second_failure=True)
                 else:
-                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, res.summary, is_second_failure=False)
+                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, effective_summary, is_second_failure=False)
 
             task.active_app = self.working_memory.state.current_app or task.active_app
             session_bits = [

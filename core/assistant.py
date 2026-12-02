@@ -206,8 +206,10 @@ class JarvisAssistant:
             task = existing_task
             task.status = TaskStatus.UNDERSTANDING
             task.classification = turn.classification
-            if turn.classification == "MODIFY_GOAL" and turn.updated_goal:
-                task.user_request = turn.updated_goal
+            task.error = ""
+            task.final_response = ""
+            task.spoken_response = ""
+            task.user_request = (turn.updated_goal or text).strip() or text
             if turn.active_app:
                 task.active_app = turn.active_app
             session_bits = [b for b in (turn.active_site, turn.active_folder) if b]
@@ -223,7 +225,7 @@ class JarvisAssistant:
             task.classification = turn.classification
             task.active_app = turn.active_app or live_state.foreground_app
             task.active_session = " | ".join(b for b in (live_state.browser_site, live_state.explorer_folder) if b)
-            self.working_memory.start_new_goal(task.task_id, text, preserve_env=True)
+            self.working_memory.start_new_goal(task.task_id, turn.updated_goal or text, preserve_env=True)
         self.task_manager.update_task(task)
         if status_cb:
             status_cb("Understanding request...")

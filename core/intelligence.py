@@ -72,6 +72,32 @@ class CognitiveDecision:
     queued_legacy_steps: list[dict[str, Any]] = field(default_factory=list)
 
 
+_REPLY_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"reply": {"type": "string"}},
+    "required": ["reply"],
+    "additionalProperties": False,
+}
+
+_STEP_DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["call_tool", "clarify", "finish", "expand_tools"]},
+        "turn_mode": {"type": "string"},
+        "interpreted_goal": {"type": "string"},
+        "title": {"type": "string"},
+        "tool": {"type": "string"},
+        "args": {"type": "object"},
+        "plan": {"type": "array", "items": {"type": "string"}},
+        "reply": {"type": "string"},
+        "category": {"type": "string"},
+        "recovery_strategy": {"type": "string"},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+
+
 class CognitiveEngine:
     """
     Unified reasoning core combining:
@@ -127,6 +153,7 @@ class CognitiveEngine:
             extra_categories=extra_categories,
             used_tools=used_tools,
             failed_tools=failed_tools,
+            limit=18,
         )
         return selected, self.tool_registry.format_compact_for_agent(selected)
 
@@ -249,6 +276,8 @@ class CognitiveEngine:
         used_tools: list[str],
         failed_tools: list[str] | None = None,
         cancel_event=None,
+        turn_classification: str = "",
+        has_turn_actions: bool = True,
     ) -> CognitiveDecision:
         """Execute one unified observe->understand->select->plan reasoning step via local LLM."""
         _, tools_text = self.discover_tools_for_step(
@@ -265,15 +294,20 @@ class CognitiveEngine:
         )
         sys_prompt = f"{AGENT_RUNTIME_SYSTEM_PROMPT}\n{lang_rule}"
 
-        conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=6)
+        hist_limit = 2 if turn_classification == "NEW_TASK" else 6
+        conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=hist_limit)
+        if turn_classification == "NEW_TASK" and len(conv_summary) > 350:
+            conv_summary = clip_text(conv_summary, 350, tail_keep=100)
         rel_memory = self.memory.build_relevant_context(
             query=user_goal,
             active_app=self.working_memory.state.current_app,
         )
+        if turn_classification == "NEW_TASK" and len(rel_memory) > 400:
+            rel_memory = clip_text(rel_memory, 400, tail_keep=0)
         wm_block = self.working_memory.to_prompt_block()
 
         wm_actions = self.working_memory.state.completed_actions
-        if wm_actions:
+        if wm_actions and has_turn_actions:
             done_list = ", ".join(
                 f"{a['tool']}({'OK' if a['ok'] else 'FAILED'})" for a in wm_actions[-6:]
             )
@@ -282,16 +316,19 @@ class CognitiveEngine:
                 f"User goal: {user_goal}\n"
                 f"Executed steps so far: {done_list}\n"
                 f"Latest verified observation [{last_act['verification_status']}]: "
-                f"{clip_text(last_act['summary'], 450, tail_keep=120)}\n"
-                "CRITICAL: If the verified observation above already fulfills or answers the user's goal, "
-                "immediately return {'action':'finish','reply':'concise verified answer'} — do NOT call extra verification or duplicate tools. "
-                "Only choose 'call_tool' for a genuinely remaining unfulfilled step, or 'clarify' if critical info is missing."
+                f"{clip_text(last_act['summary'], 400, tail_keep=100)}\n"
+                "CRITICAL: Check whether ALL parts of the user goal (including navigating to a requested website, searching a query, or performing an action) are truly satisfied. "
+                "If fulfilled, STOP calling tools and return {\"action\":\"finish\",\"reply\":\"<concise verified answer>\"}. "
+                "If ANY part of the user goal still remains (e.g. browser opened but requested URL/search not run yet), call the next capability now. "
+                "State ONLY the exact target, browser, app, path, or value confirmed in Latest verified observation. "
+                "Start JSON directly with \"action\" — NEVER output 'user_input' or 'analysis'."
             )
         else:
             step_prompt = (
                 f"User message / goal: {user_goal}\n"
-                "Reason over the full context, WorkingMemory provenance, and available capabilities, "
-                "and return one JSON decision ('call_tool', 'clarify', or 'finish')."
+                "Reason over the context, WorkingMemory provenance, and available capabilities, "
+                "and start your JSON directly with \"action\" ('call_tool', 'clarify', or 'finish'). "
+                "NEVER wrap output in 'user_input' or 'analysis'."
             )
         if loop_hint:
             step_prompt += f"\n\nRuntime guidance:\n{loop_hint}"
@@ -326,6 +363,7 @@ class CognitiveEngine:
             num_predict=650,
             keep_alive=keep_alive,
             format_json=True,
+            format_schema=_STEP_DECISION_SCHEMA,
             think=False,
             cancel_event=cancel_event,
             **self.model_manager.chat_kwargs(),
@@ -390,7 +428,7 @@ class CognitiveEngine:
             else (
                 "Reply in natural Telugu script."
                 if lang_style == "telugu"
-                else "Reply in natural Andhra Pradesh Roman Telugu + English code-switching."
+                else "Reply in clear, fluent Andhra Pradesh Roman Telugu + English code-switching (e.g., 'Nenu bagunnanu! Cheppandi, em help cheyyanu?')."
             )
         )
         conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=8)
@@ -403,7 +441,9 @@ class CognitiveEngine:
             f"{JARVIS_PERSONA_PROMPT}\n"
             "CONVERSATIONAL MODE: The user is conversing naturally or asking a conceptual question requiring no PC tools. "
             "Respond warmly, naturally, and directly in the user's language.\n"
-            f"{lang_rule}"
+            f"{lang_rule}\n"
+            'STRICT OUTPUT RULE: Return ONLY ONE single-key JSON object: {"reply": "your natural concise response"}. '
+            'NEVER output "analysis", "user_input", or nested JSON keys.'
         )
         if conv_summary:
             sys_content += f"\nEarlier conversation summary:\n{clip_text(conv_summary, 700)}"
@@ -427,23 +467,53 @@ class CognitiveEngine:
                 raw = self.model_manager.client.chat(
                     model=model,
                     messages=messages,
-                    temperature=0.5,
+                    temperature=0.3,
                     num_ctx=num_ctx,
-                    num_predict=800,
+                    num_predict=300,
                     keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
-                    format_json=False,
+                    format_json=True,
+                    format_schema=_REPLY_JSON_SCHEMA,
                     think=False,
                     cancel_event=cancel_event,
                     **self.model_manager.chat_kwargs(),
                 )
                 cleaned = (raw or "").strip()
                 if cleaned.startswith("{"):
+                    parsed_reply = ""
                     try:
                         obj = extract_json_object(cleaned)
-                        cleaned = str(obj.get("reply", "")).strip() or cleaned
+                        rep_val = obj.get("reply")
+                        if isinstance(rep_val, str):
+                            parsed_reply = rep_val.strip()
                     except Exception:
-                        pass
-                if cleaned:
+                        parsed_reply = ""
+                    if parsed_reply:
+                        return parsed_reply
+                    # Retry once with compact single-key JSON instruction if model emitted wrapper analysis JSON
+                    if not (cancel_event is not None and cancel_event.is_set()):
+                        raw2 = self.model_manager.client.chat(
+                            model=model,
+                            messages=[
+                                {"role": "system", "content": f'{lang_rule} Return ONLY {{"reply": "natural 1-2 sentence reply"}}.'},
+                                {"role": "user", "content": user_text},
+                            ],
+                            temperature=0.4,
+                            num_ctx=num_ctx,
+                            num_predict=180,
+                            keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
+                            format_json=True,
+                            think=False,
+                            cancel_event=cancel_event,
+                            **self.model_manager.chat_kwargs(),
+                        )
+                        try:
+                            obj2 = extract_json_object(raw2)
+                            rep2 = obj2.get("reply")
+                            if isinstance(rep2, str) and rep2.strip():
+                                return rep2.strip()
+                        except Exception:
+                            pass
+                elif cleaned:
                     return cleaned
             except OllamaCancelled:
                 raise
@@ -494,7 +564,8 @@ class CognitiveEngine:
                     {
                         "role": "system",
                         "content": (
-                            "Summarize verified execution results concisely and honestly in JSON: {\"reply\": \"...\"}. "
+                            'Summarize verified execution results concisely and honestly in JSON: {"reply": "plain text summary string"}. '
+                            "The value of 'reply' MUST be a single plain-text string (not a nested JSON object). "
                             "Clearly separate succeeded steps, partially completed steps, and failed blockers without exaggerating."
                         ),
                     },
@@ -508,14 +579,15 @@ class CognitiveEngine:
                 num_predict=320,
                 keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
                 format_json=True,
+                format_schema=_REPLY_JSON_SCHEMA,
                 think=False,
                 cancel_event=cancel_event,
                 **self.model_manager.chat_kwargs(),
             )
             obj = extract_json_object(raw)
-            rep = str(obj.get("reply", "")).strip()
-            if rep:
-                return rep
+            rep = obj.get("reply", "")
+            if isinstance(rep, str) and rep.strip():
+                return rep.strip()
         except OllamaCancelled:
             raise
         except Exception as exc:
