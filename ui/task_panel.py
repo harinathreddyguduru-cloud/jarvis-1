@@ -28,6 +28,7 @@ STATUS_BADGE_STYLES: dict[str, str] = {
     TaskStatus.EXECUTING.value: "color: #22D3EE; font-weight: 700;",
     TaskStatus.WAITING_AUTHORIZATION.value: "color: #FBBF24; font-weight: 700;",
     TaskStatus.WAITING_CONFIRMATION.value: "color: #FBBF24; font-weight: 700;",
+    TaskStatus.WAITING_INPUT.value: "color: #FBBF24; font-weight: 700;",
     TaskStatus.VERIFYING.value: "color: #34D399; font-weight: 700;",
     TaskStatus.RECOVERING.value: "color: #F59E0B; font-weight: 700;",
     TaskStatus.COMPLETED.value: "color: #34D399; font-weight: 700;",
@@ -48,6 +49,7 @@ class TaskPanel(QFrame):
         super().__init__(parent)
         self.setObjectName("Card")
         self._history_ids: set[str] = set()
+        self._history_items: dict[str, QListWidgetItem] = {}
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
 
@@ -121,8 +123,10 @@ class TaskPanel(QFrame):
         add_row = QHBoxLayout()
         self.rem_title = QLineEdit()
         self.rem_title.setPlaceholderText("Reminder title...")
+        self.rem_title.returnPressed.connect(self._emit_add_reminder)
         self.rem_due = QLineEdit()
         self.rem_due.setPlaceholderText("e.g. '6 PM' or 'repu morning'")
+        self.rem_due.returnPressed.connect(self._emit_add_reminder)
         add_btn = QPushButton("Add")
         add_btn.setObjectName("PrimaryBtn")
         add_btn.clicked.connect(self._emit_add_reminder)
@@ -227,13 +231,24 @@ class TaskPanel(QFrame):
                 ver = f" — {step.verification}" if step.verification else ""
                 self.steps_list.addItem(f"{icon} {step.index + 1}. {step.title} ({step.tool}){rec}{ver}")
 
-        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED) and task.task_id not in self._history_ids:
-            self._history_ids.add(task.task_id)
+        if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
             tag = "[OK]" if task.status == TaskStatus.COMPLETED else ("[ERR]" if task.status == TaskStatus.FAILED else "[STOP]")
             req_short = task.user_request[:42] + ("..." if len(task.user_request) > 42 else "")
-            self.history_list.insertItem(0, f"{tag} {req_short} ({task.status.value})")
-            while self.history_list.count() > 25:
-                self.history_list.takeItem(self.history_list.count() - 1)
+            line_text = f"{tag} {req_short} ({task.status.value})"
+            if task.task_id in self._history_items:
+                self._history_items[task.task_id].setText(line_text)
+            elif task.task_id not in self._history_ids:
+                self._history_ids.add(task.task_id)
+                item = QListWidgetItem(line_text)
+                item.setData(256, task.task_id)
+                self._history_items[task.task_id] = item
+                self.history_list.insertItem(0, item)
+                while self.history_list.count() > 25:
+                    removed = self.history_list.takeItem(self.history_list.count() - 1)
+                    if removed is not None:
+                        old_id = removed.data(256)
+                        if old_id:
+                            self._history_items.pop(str(old_id), None)
 
     def load_history(self, records: list[dict]) -> None:
         """Populate Recent Execution History from SQLite on startup without duplicates."""
@@ -246,7 +261,10 @@ class TaskPanel(QFrame):
             tag = "[OK]" if st == TaskStatus.COMPLETED.value else ("[ERR]" if st == TaskStatus.FAILED.value else "[STOP]")
             req = str(r.get("user_request", ""))
             req_short = req[:42] + ("..." if len(req) > 42 else "")
-            self.history_list.addItem(f"{tag} {req_short} ({st})")
+            item = QListWidgetItem(f"{tag} {req_short} ({st})")
+            item.setData(256, tid)
+            self._history_items[tid] = item
+            self.history_list.addItem(item)
 
     def refresh_reminders(self, reminders: list) -> None:
         self.rem_list.clear()

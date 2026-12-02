@@ -88,16 +88,18 @@ class FileManagerTool:
         """If a hardcoded path like C:\\Users\\<user>\\Desktop fails, recover via Windows Known Folders."""
         if parent_dir.exists() and parent_dir.is_dir():
             return parent_dir
-        low = str(parent_dir).lower()
-        for known in ("desktop", "documents", "downloads", "pictures", "videos", "music"):
-            marker = f"\\{known}"
-            if marker in low:
-                idx = low.index(marker)
-                tail = str(parent_dir)[idx + len(marker) :].lstrip("\\/")
-                real_base = get_known_folder(known)
-                candidate = (real_base / tail).resolve() if tail else real_base
-                if candidate.exists() or real_base.exists():
-                    return candidate
+        m = re.match(
+            r"^[a-zA-Z]:\\Users\\[^\\]+\\(desktop|documents|downloads|pictures|videos|music)(?:\\(.*))?$",
+            str(parent_dir),
+            flags=re.I,
+        )
+        if m:
+            known = m.group(1).lower()
+            tail = (m.group(2) or "").lstrip("\\/")
+            real_base = get_known_folder(known)
+            candidate = (real_base / tail).resolve() if tail else real_base
+            if candidate.exists() or real_base.exists():
+                return candidate
         return parent_dir
 
     def create_folder(
@@ -209,6 +211,17 @@ class FileManagerTool:
         parent_dir = self._recover_parent_dir(parent_dir)
         target = (parent_dir / clean_name).resolve()
 
+        if target.exists() and target.is_dir():
+            return {
+                "ok": False,
+                "path": str(target),
+                "name": clean_name,
+                "location_label": loc_label,
+                "default_ext_applied": default_ext_applied,
+                "already_exists": False,
+                "message": f"A folder named '{clean_name}' already exists at {target}.",
+            }
+
         already_exists = target.exists() and target.is_file()
         if already_exists and not overwrite:
             ov_decision = self.permissions.check_and_confirm(
@@ -258,7 +271,7 @@ class FileManagerTool:
                         "name": clean_name,
                         "location_label": loc_label,
                         "default_ext_applied": default_ext_applied,
-                        "already_exists": False,
+                        "already_exists": already_exists,
                         "message": f"Created file '{clean_name}' at {target}.",
                     }
             except OSError as exc:
@@ -282,11 +295,14 @@ class FileManagerTool:
         }
 
     def copy_file(self, src: str, dst_folder: str, current_dir: Path | None = None) -> tuple[bool, str, str]:
-        src_p = Path(src).resolve()
+        raw_src = Path(src).expanduser()
+        src_p = (current_dir / raw_src).resolve() if (not raw_src.is_absolute() and current_dir is not None) else raw_src.resolve()
         dst_dir = self.resolve_folder(dst_folder, current_dir=current_dir)
         if not src_p.exists():
             return False, "", f"Source not found: {src_p}"
         dst_p = dst_dir / src_p.name
+        if self.permissions.is_path_blocked(src_p) or self.permissions.is_path_blocked(dst_p):
+            return False, "", f"Blocked protected system path."
         decision = self.permissions.check_and_confirm(
             "file_copy",
             f"Copy '{src_p.name}' to '{dst_dir}'",
@@ -294,14 +310,17 @@ class FileManagerTool:
         )
         if not decision.approved:
             return False, "", decision.reason
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        if src_p.is_dir():
-            shutil.copytree(str(src_p), str(dst_p), dirs_exist_ok=False)
-            ok = dst_p.exists() and dst_p.is_dir()
-            return ok, str(dst_p), f"Copied folder to {dst_p}." if ok else "Copy verification failed."
-        shutil.copy2(str(src_p), str(dst_p))
-        ver = verify_file_exists(dst_p)
-        return ver.ok, str(dst_p), ver.message
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            if src_p.is_dir():
+                shutil.copytree(str(src_p), str(dst_p), dirs_exist_ok=False)
+                ok = dst_p.exists() and dst_p.is_dir()
+                return ok, str(dst_p), f"Copied folder to {dst_p}." if ok else "Copy verification failed."
+            shutil.copy2(str(src_p), str(dst_p))
+            ver = verify_file_exists(dst_p)
+            return ver.ok, str(dst_p), ver.message
+        except (OSError, shutil.Error) as exc:
+            return False, "", f"Copy failed for '{src_p.name}': {exc}"
 
     def analyze_cleanup(self, folder: str = "downloads", large_mb: int = 100) -> CleanupReport:
         target = self.resolve_folder(folder)
@@ -424,12 +443,14 @@ class FileManagerTool:
             "message": f"Moved {len(deleted)} file(s) to Recycle Bin." + (f" Failed: {len(failed)}." if failed else ""),
         }
 
-    def move_file(self, src: str, dst_folder: str) -> tuple[bool, str]:
-        src_p = Path(src).resolve()
-        dst_dir = self.resolve_folder(dst_folder)
+    def move_file(self, src: str, dst_folder: str, current_dir: Path | None = None) -> tuple[bool, str]:
+        raw_src = Path(src).expanduser()
+        src_p = (current_dir / raw_src).resolve() if (not raw_src.is_absolute() and current_dir is not None) else raw_src.resolve()
+        dst_dir = self.resolve_folder(dst_folder, current_dir=current_dir)
         if not src_p.exists():
             return False, f"Source not found: {src_p}"
 
+        was_dir = src_p.is_dir()
         dst_p = dst_dir / src_p.name
         decision = self.permissions.check_and_confirm(
             "file_move",
@@ -439,24 +460,41 @@ class FileManagerTool:
         if not decision.approved:
             return False, decision.reason
 
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src_p), str(dst_p))
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_p), str(dst_p))
+        except (OSError, shutil.Error) as exc:
+            return False, f"Move failed for '{src_p.name}': {exc}"
+
+        if was_dir:
+            ok = dst_p.exists() and dst_p.is_dir()
+            return ok, f"Verified folder moved to {dst_p}." if ok else f"Moved folder not found at {dst_p}."
         ver = verify_file_exists(dst_p)
         return ver.ok, ver.message
 
     def rename_file(self, src: str, new_name: str) -> tuple[bool, str]:
         src_p = Path(src).resolve()
         if not src_p.exists():
-            return False, f"File not found: {src_p}"
-        dst_p = src_p.with_name(new_name)
+            return False, f"Item not found: {src_p}"
+        clean_new = self._sanitize_item_name(new_name)
+        if not clean_new or any(sep in new_name for sep in ("\\", "/")):
+            return False, f"Invalid target name '{new_name}'."
+        was_dir = src_p.is_dir()
+        dst_p = src_p.with_name(clean_new)
         decision = self.permissions.check_and_confirm(
             "file_rename",
-            f"Rename '{src_p.name}' to '{new_name}'",
+            f"Rename '{src_p.name}' to '{clean_new}'",
             affected_paths=[str(src_p), str(dst_p)],
         )
         if not decision.approved:
             return False, decision.reason
-        src_p.rename(dst_p)
+        try:
+            src_p.rename(dst_p)
+        except OSError as exc:
+            return False, f"Rename failed for '{src_p.name}': {exc}"
+        if was_dir:
+            ok = dst_p.exists() and dst_p.is_dir()
+            return ok, f"Verified folder renamed to {dst_p}." if ok else f"Renamed folder not found at {dst_p}."
         ver = verify_file_exists(dst_p)
         return ver.ok, ver.message
 
@@ -464,6 +502,8 @@ class FileManagerTool:
         target = self.resolve_folder(folder)
         if not target.exists() or not target.is_dir():
             return False, f"Folder not found: {target}"
+        if self.permissions.is_path_blocked(target):
+            return False, f"Blocked protected system path: {target}"
         files = [p for p in target.iterdir() if p.is_file()]
         if not files:
             return True, f"No loose files to organize in {target}."
@@ -491,9 +531,12 @@ class FileManagerTool:
             ext = f.suffix.lower()
             cat = next((name for name, exts in categories.items() if ext in exts), "Other")
             dest_dir = target / cat
-            dest_dir.mkdir(exist_ok=True)
-            dest = dest_dir / f.name
-            if not dest.exists():
-                shutil.move(str(f), str(dest))
-                moved += 1
+            try:
+                dest_dir.mkdir(exist_ok=True)
+                dest = dest_dir / f.name
+                if not dest.exists():
+                    shutil.move(str(f), str(dest))
+                    moved += 1
+            except (OSError, shutil.Error):
+                continue
         return True, f"Organized {moved} file(s) inside {target}."

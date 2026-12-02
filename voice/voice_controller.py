@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -108,7 +109,7 @@ class VoiceController:
         self._accumulator: UtteranceAccumulator | None = None
         self._pending_wake_trailing_cmd: str = ""
         self._pending_audio: np.ndarray | None = None
-        self._pending_text: str = ""
+        self._pending_texts: deque[tuple[str, bool]] = deque()
         self._pending_reply_spoken: str = ""
 
         # Anti-echo & barge-in tracking
@@ -131,15 +132,22 @@ class VoiceController:
 
     @property
     def state(self) -> VoiceState:
-        return self._state
+        with self._lock:
+            return self._state
 
     @property
     def hands_free_enabled(self) -> bool:
         return self._hands_free_enabled
 
     def _emit_state(self, state: VoiceState, custom_label: str = "") -> None:
-        self._state = state
-        label = custom_label or STATE_DISPLAY.get(state, state.value)
+        with self._lock:
+            self._state = state
+            mic_desc = self._describe_mic_status()
+        label = custom_label or (
+            "Idle (Hands-Free Off)"
+            if state == VoiceState.SLEEPING and not self._hands_free_enabled
+            else STATE_DISPLAY.get(state, state.value)
+        )
         color = STATE_COLORS.get(state, "#22D3EE")
         active = state in (
             VoiceState.WAKE_DETECTED,
@@ -156,9 +164,15 @@ class VoiceController:
                 pass
         if self.on_mic_status:
             try:
-                self.on_mic_status(self._describe_mic_status())
+                self.on_mic_status(mic_desc)
             except Exception:
                 pass
+
+    def _idle_or_muted_state(self) -> None:
+        if self.assistant.microphone.muted:
+            self._emit_state(VoiceState.MUTED)
+        else:
+            self._emit_state(VoiceState.SLEEPING)
 
     def _describe_mic_status(self) -> str:
         mic = self.assistant.microphone
@@ -180,6 +194,7 @@ class VoiceController:
         self._started = True
         self._stop_evt.clear()
         self.assistant.microphone.error_callback = self._on_mic_error
+        self.assistant.microphone.recovery_callback = self._on_mic_recovered
         self.assistant.microphone.subscribe_frames(self._on_audio_frame)
         if start_mic_stream:
             self.assistant.microphone.start_shared_stream()
@@ -191,17 +206,21 @@ class VoiceController:
         )
         self._worker_thread.start()
 
-        if self.assistant.microphone.muted:
-            self._emit_state(VoiceState.MUTED)
-        else:
-            self._emit_state(VoiceState.SLEEPING)
+        self._idle_or_muted_state()
 
     def stop(self) -> None:
         self._stop_evt.set()
         self._work_evt.set()
+        self.wake_detector.stop()
         self.assistant.tts.stop_speaking()
+        self.assistant.microphone.error_callback = None
+        self.assistant.microphone.recovery_callback = None
         self.assistant.microphone.unsubscribe_frames(self._on_audio_frame)
         self.assistant.microphone.stop_shared_stream()
+        t = self._worker_thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._worker_thread = None
         self._started = False
 
     def _on_mic_error(self, msg: str) -> None:
@@ -209,9 +228,14 @@ class VoiceController:
             self.on_system_notice(f"Audio device warning: {msg}")
         self._emit_state(VoiceState.ERROR, f"Error — {msg[:48]}")
 
+    def _on_mic_recovered(self) -> None:
+        if self.on_system_notice:
+            self.on_system_notice("Microphone reconnected.")
+        self._idle_or_muted_state()
+
     def set_muted(self, muted: bool) -> None:
         self.assistant.microphone.set_muted(muted)
-        self.wake_detector.paused = muted
+        self.wake_detector.paused = muted or not self._hands_free_enabled
         if muted:
             self.assistant.tts.stop_speaking()
             with self._lock:
@@ -237,9 +261,10 @@ class VoiceController:
             self.assistant.settings.get("voice.hands_free_enabled", True)
             and self.assistant.settings.get("voice.wake_word_enabled", True)
         )
-        self.speech_vad.energy_threshold = float(
-            self.assistant.settings.get("voice.silence_threshold", 0.015)
-        )
+        with self._lock:
+            self.speech_vad.energy_threshold = float(
+                self.assistant.settings.get("voice.silence_threshold", 0.015)
+            )
         self.wake_detector.paused = not self._hands_free_enabled or self.assistant.microphone.muted
 
     def go_to_sleep(self, speak_confirmation: bool = True, lang_style: str = "english") -> None:
@@ -259,7 +284,7 @@ class VoiceController:
             self._speak_blocking_quiet(msg)
         if self.assistant.settings.get("voice.chimes_enabled", True):
             play_chime("sleep", volume=float(self.assistant.settings.get("voice.volume", 0.9)))
-        self._emit_state(VoiceState.SLEEPING)
+        self._idle_or_muted_state()
 
     def _speak_blocking_quiet(self, text: str) -> None:
         """Speak short confirmation in-line cleanly without enabling barge-in to re-loop to listening."""
@@ -289,7 +314,7 @@ class VoiceController:
     def resume_after_ptt(self, audio: np.ndarray) -> None:
         self.wake_detector.paused = not self._hands_free_enabled or self.assistant.microphone.muted
         if audio.size == 0:
-            self._emit_state(VoiceState.SLEEPING)
+            self._idle_or_muted_state()
             return
         with self._lock:
             self._pending_audio = audio
@@ -298,9 +323,11 @@ class VoiceController:
 
     def submit_text_command(self, text: str, speak_reply: bool = True) -> None:
         """Process typed/quick-action command cleanly through the same assistant pipeline."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
         with self._lock:
-            self._pending_text = text.strip()
-            self._listen_mode = "text" if speak_reply else "text_silent"
+            self._pending_texts.append((cleaned, speak_reply))
         self._work_evt.set()
 
     def _begin_listening(
@@ -328,23 +355,29 @@ class VoiceController:
         self._emit_state(VoiceState.LISTENING)
 
     def _on_wake_hit(self, hit: WakeHit) -> None:
-        if self._state != VoiceState.SLEEPING:
+        if self.state != VoiceState.SLEEPING or self.assistant.microphone.muted:
             return
         logger.info("Wake hit: %s (score=%.3f inline=%r)", hit.wake_type, hit.score, hit.inline_command)
         self._no_speech_retries = 0
         self._emit_state(VoiceState.WAKE_DETECTED)
-        if self.assistant.settings.get("voice.chimes_enabled", True):
+        chime_played = False
+        if (
+            self.assistant.settings.get("voice.chimes_enabled", True)
+            and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and os.environ.get("JARVIS_MUTE_CHIMES") != "1"
+        ):
             play_chime("wake", volume=float(self.assistant.settings.get("voice.volume", 0.9)))
+            chime_played = True
 
         if hit.inline_command and len(hit.inline_command.split()) >= 2:
             with self._lock:
-                self._pending_text = hit.inline_command
+                self._pending_texts.append((hit.inline_command.strip(), True))
                 self._listen_mode = "wake"
             self._work_evt.set()
             return
 
-        # Brief 120ms wait so wake chime finishes before listening
-        time.sleep(0.12)
+        if chime_played:
+            self._echo_guard_until_ts = time.monotonic() + 0.12
         self._begin_listening(mode="wake")
 
     def process_external_frame(self, frame_512: np.ndarray) -> None:
@@ -359,12 +392,12 @@ class VoiceController:
         if now < self._echo_guard_until_ts:
             return
 
-        state = self._state
+        state = self.state
 
         # 1. Sleeping -> Wake Word Detection ONLY (CPU)
         if state == VoiceState.SLEEPING:
             if self._hands_free_enabled and not self.wake_detector.paused:
-                hit = self.wake_detector.process_frame(frame_512)
+                hit = self.wake_detector.process_frame(frame_512, async_burst=True)
                 if hit is not None:
                     self._on_wake_hit(hit)
             return
@@ -373,14 +406,15 @@ class VoiceController:
         if state == VoiceState.LISTENING:
             with self._lock:
                 acc = self._accumulator
-            if acc is None:
-                return
-            is_sp, _, _ = self.speech_vad.process_frame(frame_512)
-            if acc.feed(frame_512, is_sp):
-                audio = acc.audio()
-                with self._lock:
+                if acc is None:
+                    return
+                is_sp, _, _ = self.speech_vad.process_frame(frame_512)
+                done = acc.feed(frame_512, is_sp)
+                if done:
+                    audio = acc.audio()
                     self._accumulator = None
                     self._pending_audio = audio
+            if done:
                 self._work_evt.set()
             return
 
@@ -393,31 +427,39 @@ class VoiceController:
             if now - self._speaking_started_ts < 0.28:
                 return
 
-            self._barge_in_ring.append(frame_512.copy())
-            is_sp, prob, rms = self.speech_vad.process_frame(frame_512)
+            with self._lock:
+                self._barge_in_ring.append(frame_512.copy())
+                is_sp, prob, rms = self.speech_vad.process_frame(frame_512)
+                noise_floor = self.speech_vad.noise_floor
             tts_rms = float(self.assistant.tts.current_output_rms)
 
             if sens == "high":
-                min_rms, min_prob, need_frames = max(0.032, tts_rms * 1.45 + self.speech_vad.noise_floor), 0.60, 6
+                min_rms, min_prob, need_frames = max(0.032, tts_rms * 1.45 + noise_floor), 0.60, 6
             elif sens == "low":
-                min_rms, min_prob, need_frames = max(0.085, tts_rms * 2.8 + self.speech_vad.noise_floor), 0.78, 11
+                min_rms, min_prob, need_frames = max(0.085, tts_rms * 2.8 + noise_floor), 0.78, 11
             else:  # balanced
-                min_rms, min_prob, need_frames = max(0.052, tts_rms * 2.1 + self.speech_vad.noise_floor), 0.68, 8
+                min_rms, min_prob, need_frames = max(0.052, tts_rms * 2.1 + noise_floor), 0.68, 8
 
-            if is_sp and prob >= min_prob and rms >= min_rms:
-                self._barge_in_streak += 1
-                if self._barge_in_streak >= need_frames:
-                    self._barge_in_streak = 0
-                    logger.info("Barge-in triggered (rms=%.3f tts_rms=%.3f prob=%.2f).", rms, tts_rms, prob)
-                    self.assistant.tts.stop_speaking()
-                    self._emit_state(VoiceState.INTERRUPTED)
-                    if self.on_system_notice:
-                        self.on_system_notice("Interrupted speech — listening to your new command...")
-                    seed = list(self._barge_in_ring)
-                    self._barge_in_ring.clear()
-                    self._begin_listening(mode="interrupted", seed_frames=seed, already_speaking=True)
-            else:
-                self._barge_in_streak = max(0, self._barge_in_streak - 1)
+            triggered = False
+            seed: list[np.ndarray] = []
+            with self._lock:
+                if is_sp and prob >= min_prob and rms >= min_rms:
+                    self._barge_in_streak += 1
+                    if self._barge_in_streak >= need_frames:
+                        self._barge_in_streak = 0
+                        triggered = True
+                        seed = list(self._barge_in_ring)
+                        self._barge_in_ring.clear()
+                else:
+                    self._barge_in_streak = max(0, self._barge_in_streak - 1)
+
+            if triggered:
+                logger.info("Barge-in triggered (rms=%.3f tts_rms=%.3f prob=%.2f).", rms, tts_rms, prob)
+                self.assistant.tts.stop_speaking()
+                self._emit_state(VoiceState.INTERRUPTED)
+                if self.on_system_notice:
+                    self.on_system_notice("Interrupted speech — listening to your new command...")
+                self._begin_listening(mode="interrupted", seed_frames=seed, already_speaking=True)
             return
 
         # 4. Executing / Processing -> Lightweight ONNX Wake-Word Interrupt (so "Hey JARVIS" mid-task cancels fast)
@@ -452,13 +494,14 @@ class VoiceController:
         if not norm:
             return True
         now = time.monotonic()
-        if norm == self._last_cmd_norm and (now - self._last_cmd_ts) < 2.2:
-            return True
-        self._last_cmd_norm = norm
-        self._last_cmd_ts = now
+        with self._lock:
+            if norm == self._last_cmd_norm and (now - self._last_cmd_ts) < 2.2:
+                return True
+            self._last_cmd_norm = norm
+            self._last_cmd_ts = now
         return False
 
-    def handle_recognized_text(self, raw_text: str, from_voice: bool = True) -> bool:
+    def handle_recognized_text(self, raw_text: str, from_voice: bool = True, speak_reply: bool = True) -> bool:
         """Process transcribed or typed command cleanly through intent, execution, and continuous speech."""
         text = raw_text.strip()
         if not text:
@@ -468,10 +511,10 @@ class VoiceController:
 
         if from_voice and self._looks_like_self_echo(text):
             logger.info("Ignored self-echo transcript: %r", text)
-            if self._hands_free_enabled and self._listen_mode == "follow_up":
+            if self._hands_free_enabled and self._listen_mode == "follow_up" and not self.assistant.microphone.muted:
                 self._begin_listening(mode="follow_up")
             else:
-                self._emit_state(VoiceState.SLEEPING)
+                self._idle_or_muted_state()
             return False
 
         # Emit user-visible recognized transcript
@@ -494,10 +537,10 @@ class VoiceController:
             self.assistant.tts.stop_speaking()
             if self.on_system_notice:
                 self.on_system_notice("Speech stopped.")
-            if from_voice and self._hands_free_enabled:
+            if from_voice and self._hands_free_enabled and not self.assistant.microphone.muted:
                 self._begin_listening(mode="follow_up")
             else:
-                self._emit_state(VoiceState.SLEEPING)
+                self._idle_or_muted_state()
             return True
 
         if SLEEP_CMD_RE.match(text) or SLEEP_CMD_RE.match(effective):
@@ -518,36 +561,50 @@ class VoiceController:
         try:
             task = self.assistant.handle_user_message(
                 effective,
-                status_cb=lambda s: self._emit_state(VoiceState.EXECUTING, f"Executing task — {s[:36]}"),
+                status_cb=lambda s: (
+                    None
+                    if self._stop_evt.is_set()
+                    or self.state in (VoiceState.INTERRUPTED, VoiceState.LISTENING, VoiceState.MUTED)
+                    else self._emit_state(VoiceState.EXECUTING, f"Executing task — {s[:36]}")
+                ),
             )
             display_reply = task.final_response
             spoken_reply = task.spoken_response or task.final_response
         except Exception as exc:
             logger.exception("Voice command execution error")
+            if self._stop_evt.is_set() or self.state in (VoiceState.INTERRUPTED, VoiceState.LISTENING, VoiceState.MUTED):
+                return False
             self._emit_state(VoiceState.ERROR, f"Error — {str(exc)[:40]}")
             if self.on_system_notice:
                 self.on_system_notice(f"Task error: {exc}")
             if self.assistant.settings.get("voice.chimes_enabled", True):
                 play_chime("error", volume=float(self.assistant.settings.get("voice.volume", 0.9)))
             time.sleep(0.5)
-            if from_voice and self._hands_free_enabled:
+            if from_voice and self._hands_free_enabled and not self.assistant.microphone.muted:
                 self._begin_listening(mode="follow_up")
             else:
-                self._emit_state(VoiceState.SLEEPING)
+                self._idle_or_muted_state()
+            return False
+
+        if self._stop_evt.is_set() or self.state in (VoiceState.INTERRUPTED, VoiceState.LISTENING):
             return False
 
         if self.on_assistant_reply:
             self.on_assistant_reply(display_reply, spoken_reply)
 
         if STOP_RE.match(effective) and not from_voice:
-            self._emit_state(VoiceState.SLEEPING)
+            self._idle_or_muted_state()
+            return True
+
+        if not speak_reply:
+            self._idle_or_muted_state()
             return True
 
         self._speak_and_continue(spoken_reply, from_voice=from_voice)
         return True
 
     def _speak_and_continue(self, spoken_reply: str, from_voice: bool) -> None:
-        if spoken_reply and self.assistant.settings.get("voice.tts_enabled", True):
+        if spoken_reply and self.assistant.settings.get("voice.tts_enabled", True) and not self._stop_evt.is_set():
             with self._lock:
                 self._accumulator = None
                 self._barge_in_streak = 0
@@ -555,18 +612,22 @@ class VoiceController:
                 self._speaking_started_ts = time.monotonic()
             self._emit_state(VoiceState.SPEAKING)
             self.assistant.tts.speak(spoken_reply, blocking=True)
-            self._echo_guard_until_ts = time.monotonic() + 0.35
 
-            # If barge-in interrupted TTS and switched directly to LISTENING, don't overwrite state!
+            # If barge-in interrupted TTS and switched directly to LISTENING, don't set echo guard or overwrite state!
             with self._lock:
-                if self._accumulator is not None or self._state in (VoiceState.INTERRUPTED, VoiceState.LISTENING):
+                if (
+                    self._accumulator is not None
+                    or self._state in (VoiceState.INTERRUPTED, VoiceState.LISTENING, VoiceState.MUTED)
+                    or self._stop_evt.is_set()
+                ):
                     return
+            self._echo_guard_until_ts = time.monotonic() + 0.35
 
         continuous = bool(self.assistant.settings.get("voice.continuous_listening", True))
         if from_voice and self._hands_free_enabled and continuous and not self.assistant.microphone.muted:
             self._begin_listening(mode="follow_up")
         else:
-            self._emit_state(VoiceState.SLEEPING)
+            self._idle_or_muted_state()
 
     def _worker_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -575,54 +636,62 @@ class VoiceController:
             if self._stop_evt.is_set():
                 break
 
-            with self._lock:
-                audio = self._pending_audio
-                self._pending_audio = None
-                text = self._pending_text
-                self._pending_text = ""
-                mode = self._listen_mode
+            while not self._stop_evt.is_set():
+                with self._lock:
+                    text_item = self._pending_texts.popleft() if self._pending_texts else None
+                    audio = None if text_item is not None else self._pending_audio
+                    if text_item is None:
+                        self._pending_audio = None
+                    mode = self._listen_mode
 
-            if text:
-                self.handle_recognized_text(text, from_voice=(mode not in ("text", "text_silent")))
-                continue
+                if text_item is not None:
+                    text, speak_reply = text_item
+                    self.handle_recognized_text(
+                        text,
+                        from_voice=(mode == "wake"),
+                        speak_reply=speak_reply,
+                    )
+                    continue
 
-            if audio is None:
-                continue
+                if audio is None:
+                    break
 
-            # Silent / no-speech handling
-            if audio.size == 0:
-                if mode in ("wake", "manual") and self._no_speech_retries == 0:
-                    self._no_speech_retries += 1
-                    msg = "I didn't hear you. Try again."
-                    if self.on_system_notice:
-                        self.on_system_notice(msg)
-                    self._speak_blocking_quiet(msg)
-                    if not self.assistant.microphone.muted:
-                        self._begin_listening(mode="follow_up")
-                else:
-                    self._emit_state(VoiceState.SLEEPING)
-                continue
-
-            # Transcribe captured speech with Whisper (RTX 3050 CUDA / auto CPU fallback)
-            self._emit_state(VoiceState.PROCESSING)
-            res = self.assistant.stt.transcribe(audio, sample_rate=16000)
-            if not res.ok or not res.text.strip():
-                if mode in ("wake", "manual") and self._no_speech_retries == 0:
-                    self._no_speech_retries += 1
-                    msg = "I didn't hear you. Try again."
-                    if self.on_system_notice:
-                        self.on_system_notice(msg)
-                    self._speak_blocking_quiet(msg)
-                    if not self.assistant.microphone.muted:
-                        self._begin_listening(mode="follow_up")
-                else:
-                    if res.error and "too short" not in res.error.lower() and "silent" not in res.error.lower():
-                        self._emit_state(VoiceState.ERROR, f"Error — {res.error[:40]}")
+                # Silent / no-speech handling
+                if audio.size == 0:
+                    if mode in ("wake", "manual") and self._no_speech_retries == 0:
+                        self._no_speech_retries += 1
+                        msg = "I didn't hear you. Try again."
                         if self.on_system_notice:
-                            self.on_system_notice(f"Voice recognition: {res.error}")
-                        time.sleep(0.4)
-                    self._emit_state(VoiceState.SLEEPING)
-                continue
+                            self.on_system_notice(msg)
+                        self._speak_blocking_quiet(msg)
+                        if not self.assistant.microphone.muted and not self._stop_evt.is_set():
+                            self._begin_listening(mode="follow_up")
+                    else:
+                        self._idle_or_muted_state()
+                    continue
 
-            self._no_speech_retries = 0
-            self.handle_recognized_text(res.text.strip(), from_voice=True)
+                # Transcribe captured speech with Whisper (RTX 3050 CUDA / auto CPU fallback)
+                self._emit_state(VoiceState.PROCESSING)
+                res = self.assistant.stt.transcribe(audio, sample_rate=16000)
+                if self._stop_evt.is_set() or self.state in (VoiceState.INTERRUPTED, VoiceState.LISTENING, VoiceState.MUTED):
+                    continue
+                if not res.ok or not res.text.strip():
+                    if mode in ("wake", "manual") and self._no_speech_retries == 0:
+                        self._no_speech_retries += 1
+                        msg = "I didn't hear you. Try again."
+                        if self.on_system_notice:
+                            self.on_system_notice(msg)
+                        self._speak_blocking_quiet(msg)
+                        if not self.assistant.microphone.muted and not self._stop_evt.is_set():
+                            self._begin_listening(mode="follow_up")
+                    else:
+                        if res.error and "too short" not in res.error.lower() and "silent" not in res.error.lower():
+                            self._emit_state(VoiceState.ERROR, f"Error — {res.error[:40]}")
+                            if self.on_system_notice:
+                                self.on_system_notice(f"Voice recognition: {res.error}")
+                            time.sleep(0.4)
+                        self._idle_or_muted_state()
+                    continue
+
+                self._no_speech_retries = 0
+                self.handle_recognized_text(res.text.strip(), from_voice=True)

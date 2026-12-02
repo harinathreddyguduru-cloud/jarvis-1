@@ -170,28 +170,47 @@ def resolve_location(
             return workspace_dir.resolve(), "JARVIS Workspace"
         if default_location.lower() == "current" and current_dir is not None and current_dir.exists():
             return current_dir.resolve(), current_dir.name
-        return resolve_location(default_location or "desktop", workspace_dir=workspace_dir)
+        return resolve_location(
+            default_location or "desktop",
+            workspace_dir=workspace_dir,
+            current_dir=current_dir,
+        )
 
-    if low in ("current", "here", "there", "inside it", "inside that", "this folder") and current_dir is not None:
-        return current_dir.resolve(), current_dir.name
+    if low in ("current", "current folder", "here", "there", "inside it", "inside that", "this folder", "."):
+        if current_dir is not None and current_dir.exists():
+            return current_dir.resolve(), current_dir.name
+        if low in ("current", "current folder", "here", "this folder", "."):
+            cwd = Path.cwd().resolve()
+            return cwd, cwd.name or str(cwd)
 
     if low in ("projects", "project", "workspace", "jarvis workspace") and workspace_dir is not None:
-        workspace_dir.mkdir(parents=True, exist_ok=True)
         return workspace_dir.resolve(), "JARVIS Workspace"
+
+    # Support explicit OneDrive/<KnownFolder> phrasing cleanly
+    for sep in ("\\", "/"):
+        if low.startswith(f"onedrive{sep}"):
+            tail = loc.split(sep, 1)[1].strip("\\/")
+            tail_low = tail.lower()
+            if tail_low in FOLDER_ALIASES:
+                canon = FOLDER_ALIASES[tail_low]
+                return get_known_folder(canon), canon.capitalize()
 
     canonical = FOLDER_ALIASES.get(low)
     if canonical:
         resolved = get_known_folder(canonical)
         return resolved, canonical.capitalize()
 
-    # Check if user wrote e.g. "Desktop\Subfolder" or "OneDrive\Desktop"
+    # Check if user wrote e.g. "Desktop\Subfolder" without allowing .. escape
     for alias, canon in FOLDER_ALIASES.items():
         prefix = alias + "\\"
         prefix_slash = alias + "/"
         if low.startswith(prefix) or low.startswith(prefix_slash):
             sub = loc[len(alias) + 1 :].strip("\\/")
-            base = get_known_folder(canon)
-            return (base / sub).resolve(), f"{canon.capitalize()}\\{sub}"
+            base = get_known_folder(canon).resolve()
+            candidate = (base / sub).resolve()
+            if candidate == base or base in candidate.parents:
+                return candidate, f"{canon.capitalize()}\\{sub}"
+            return base, canon.capitalize()
 
     expanded = os.path.expandvars(loc)
     p = Path(expanded).expanduser()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -73,7 +74,10 @@ class AutonomousCodingAgent:
 
     def _run_subprocess(self, cmd: str, cwd: Path, timeout: int = 45) -> tuple[int, str, str]:
         # Route `python` / `pip` through the active virtual environment interpreter.
-        parts = cmd.strip().split()
+        try:
+            parts = [p.strip('"\'') for p in shlex.split(cmd.strip(), posix=False)]
+        except ValueError:
+            parts = cmd.strip().split()
         if not parts:
             return 1, "", "Empty command"
         if parts[0] in ("python", "python3"):
@@ -89,15 +93,22 @@ class AutonomousCodingAgent:
         if bin_name not in allowed_bins and parts[0] != sys.executable:
             return 1, "", f"Blocked disallowed executable in coding sandbox: {parts[0]}"
 
-        proc = subprocess.run(
-            parts,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
+        try:
+            proc = subprocess.run(
+                parts,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            return 124, (exc.stdout or ""), f"Command timed out after {timeout}s: {cmd}"
+        except OSError as exc:
+            return 1, "", f"Failed executing '{cmd}': {exc}"
 
     def create_and_run_project(
         self,
@@ -112,6 +123,13 @@ class AutonomousCodingAgent:
             project_dir = Path(target_dir).expanduser().resolve()
         else:
             project_dir = (self.settings.get_workspace_dir() / slug).resolve()
+
+        if self.permissions.is_path_blocked(project_dir):
+            return CodingResult(
+                ok=False,
+                project_dir=project_dir,
+                message=f"Blocked protected system path: {project_dir}",
+            )
 
         if project_dir.exists() and any(project_dir.iterdir()):
             decision = self.permissions.check_and_confirm(
@@ -140,6 +158,7 @@ class AutonomousCodingAgent:
         if progress_cb:
             progress_cb(f"Generating {language} project architecture with {model}...")
 
+        num_ctx = int(self.settings.get("ai.max_context_tokens", 8192))
         user_prompt = (
             f"Project name: {slug}\n"
             f"Language: {language}\n"
@@ -154,7 +173,7 @@ class AutonomousCodingAgent:
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.2,
-                num_ctx=4096,
+                num_ctx=num_ctx,
                 num_predict=2048,
                 format_json=True,
                 think=False,
@@ -185,7 +204,8 @@ class AutonomousCodingAgent:
             if ver.ok:
                 created_files.append(str(target))
 
-        deps = [str(d).strip() for d in spec.get("dependencies", []) if str(d).strip()]
+        raw_deps = [str(d).strip() for d in spec.get("dependencies", []) if str(d).strip()]
+        deps = [d for d in raw_deps if re.match(r"^[a-zA-Z0-9._\-\[\]<>=!,]+$", d) and not d.startswith("-")]
         if deps:
             dep_decision = self.permissions.check_and_confirm(
                 "coding_install_deps",
@@ -212,6 +232,21 @@ class AutonomousCodingAgent:
 
         test_cmd = str(spec.get("test_command") or "").strip()
         run_cmd = str(spec.get("run_command") or "").strip()
+
+        if test_cmd or run_cmd:
+            run_dec = self.permissions.check_and_confirm(
+                "coding_run",
+                f"Execute generated tests/code for '{slug}' in {project_dir}",
+                details={"test_command": test_cmd, "run_command": run_cmd},
+                affected_paths=[str(project_dir)],
+            )
+            if not run_dec.approved:
+                return CodingResult(
+                    ok=False,
+                    project_dir=project_dir,
+                    created_files=created_files,
+                    message=f"Files created, execution cancelled: {run_dec.reason}",
+                )
 
         max_fix_attempts = 2
         iterations = 0
@@ -250,15 +285,15 @@ class AutonomousCodingAgent:
                 progress_cb(f"Detected error; asking {model} to debug and fix...")
 
             current_snapshot = {
-                Path(p).relative_to(project_dir).as_posix(): Path(p).read_text(encoding="utf-8", errors="replace")
-                for p in created_files
+                Path(p).relative_to(project_dir).as_posix(): Path(p).read_text(encoding="utf-8", errors="replace")[:4000]
+                for p in created_files[:8]
                 if Path(p).exists()
             }
             fix_prompt = (
                 f"The project failed during execution/testing.\n"
                 f"Test command: {test_cmd}\nRun command: {run_cmd}\n"
                 f"STDOUT:\n{last_out[-1500:]}\nSTDERR:\n{last_err[-1500:]}\n"
-                f"Current files JSON:\n{json.dumps(current_snapshot)}\n"
+                f"Current files JSON:\n{json.dumps(current_snapshot)[:8000]}\n"
                 "Return the fixed JSON using the exact same schema (only files needing fixes or full files)."
             )
             try:
@@ -269,7 +304,7 @@ class AutonomousCodingAgent:
                         {"role": "user", "content": fix_prompt},
                     ],
                     temperature=0.15,
-                    num_ctx=4096,
+                    num_ctx=num_ctx,
                     num_predict=2048,
                     format_json=True,
                     think=False,

@@ -58,7 +58,14 @@ class GpuManager:
         self.probe_startup()
 
     def subscribe_notices(self, cb: Callable[[str], None]) -> None:
-        self._notice_callbacks.append(cb)
+        with self._lock:
+            if cb not in self._notice_callbacks:
+                self._notice_callbacks.append(cb)
+
+    def unsubscribe_notices(self, cb: Callable[[str], None]) -> None:
+        with self._lock:
+            if cb in self._notice_callbacks:
+                self._notice_callbacks.remove(cb)
 
     def _emit_notice(self, short_message: str) -> None:
         for cb in list(self._notice_callbacks):
@@ -227,7 +234,8 @@ class GpuManager:
     def should_use_gpu(self, workload: str) -> bool:
         """
         Decide whether a workload should attempt GPU acceleration.
-        Lightweight / non-AI tasks (file ops, UI, Windows automation, Piper CPU TTS) always return False.
+        Lightweight / non-AI tasks (file ops, UI, Windows automation, cloud TTS) always return False.
+        Once a component switches to CPU fallback, stays on CPU until retry_gpu() / probe_startup().
         """
         if workload in ("file_ops", "windows_automation", "ui", "tts_piper", "tts"):
             return False
@@ -236,16 +244,23 @@ class GpuManager:
         if pref == "cpu":
             return False
 
+        with self._lock:
+            snap = GpuSnapshot(**self._snapshot.__dict__)
+
         if workload == "stt":
+            if snap.stt_device == "CPU (Fallback)":
+                return False
             stt_pref = str(self.settings.get("voice.stt_device", "auto")).lower()
             if stt_pref == "cpu":
                 return False
             if stt_pref == "cuda":
-                return self._snapshot.gpu_present
-            return self._snapshot.gpu_present and self._snapshot.ctranslate2_cuda_count > 0 and self._snapshot.cublas_available
+                return snap.gpu_present
+            return snap.gpu_present and snap.ctranslate2_cuda_count > 0 and snap.cublas_available
 
         if workload in ("llm", "ollama", "image_gen"):
-            return self._snapshot.gpu_present
+            if workload in ("llm", "ollama") and snap.ollama_device == "CPU (Fallback)":
+                return False
+            return snap.gpu_present
 
         return False
 
@@ -269,10 +284,14 @@ class GpuManager:
                 self._snapshot.stt_device = detail or "GPU (CUDA)"
             elif component == "tts":
                 self._snapshot.tts_device = detail or "CPU"
-            self._snapshot.active_device = "GPU" if "GPU" in (detail or "GPU") else self._snapshot.active_device
-            if self._snapshot.status in (GpuStatus.FALLBACK, GpuStatus.ERROR):
-                self._snapshot.status = GpuStatus.AVAILABLE
-                self._snapshot.last_error = ""
+            used_gpu = "GPU" in (detail or "GPU") and "100% CPU" not in (detail or "")
+            if used_gpu:
+                self._snapshot.active_device = "GPU"
+                if self._snapshot.status in (GpuStatus.FALLBACK, GpuStatus.ERROR):
+                    self._snapshot.status = GpuStatus.AVAILABLE
+                    self._snapshot.last_error = ""
+            elif detail and "CPU" in detail:
+                self._snapshot.active_device = "CPU"
 
     def report_fallback(self, component: str, short_ui_reason: str, technical_error: str) -> None:
         """Log full error details and switch only the affected AI component cleanly to CPU fallback."""

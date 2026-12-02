@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 import winreg
 from dataclasses import dataclass, field
@@ -90,19 +92,32 @@ class SystemAdminAgent:
         cleaned_bytes = 0
         cleaned_count = 0
         if apply_safe_cleanup and temp_files:
-            # Remove only stale temp files (>24h old or safe *.tmp) that are not locked
+            # Remove only stale temp files (>24h old or safe *.tmp) after user approval
             import time as _t
             cutoff = _t.time() - 86400
+            stale = []
             for tf in temp_files[:150]:
                 try:
                     st = tf.stat()
                     if st.st_mtime < cutoff or tf.suffix.lower() in (".tmp", ".log"):
-                        sz = st.st_size
-                        tf.unlink()
-                        cleaned_bytes += sz
-                        cleaned_count += 1
+                        stale.append((tf, st.st_size))
                 except OSError:
                     continue
+            if stale:
+                dec = self.permissions.check_and_confirm(
+                    "file_delete",
+                    f"Delete {len(stale)} stale temporary file(s) from Windows Temp folder",
+                    details={"count": len(stale), "cleanup_temp": True},
+                    affected_paths=[str(tf) for tf, _ in stale[:20]],
+                )
+                if dec.approved:
+                    for tf, sz in stale:
+                        try:
+                            tf.unlink()
+                            cleaned_bytes += sz
+                            cleaned_count += 1
+                        except OSError:
+                            continue
 
         bottlenecks: list[str] = []
         if cpu_pct >= 80:
@@ -259,8 +274,12 @@ class SystemAdminAgent:
             if not matches:
                 return AdminActionResult(ok=False, summary=f"No running process matched '{target}'.")
             for p in matches:
-                if p.name().lower() in PROTECTED_PROCESSES:
-                    return AdminActionResult(ok=False, summary=f"Blocked terminating protected Windows process '{p.name()}'.")
+                try:
+                    pname = p.name()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+                if pname.lower() in PROTECTED_PROCESSES:
+                    return AdminActionResult(ok=False, summary=f"Blocked terminating protected Windows process '{pname}'.")
 
             dec = self.permissions.check_and_confirm(
                 "app_close",
@@ -355,6 +374,7 @@ Write-Output "PING={safe_host}:$ping"
 """
         res = PowerShellController.run(ps, timeout=12)
         repair_note = ""
+        repair_ok = True
         if repair:
             dec = self.permissions.check_and_confirm(
                 "network_repair",
@@ -363,9 +383,13 @@ Write-Output "PING={safe_host}:$ping"
             )
             if dec.approved:
                 fl = PowerShellController.run("ipconfig /flushdns", timeout=8)
-                repair_note = f"\nDNS Flush: {fl.stdout}"
+                repair_ok = fl.ok
+                repair_note = f"\nDNS Flush: {fl.stdout or fl.stderr}"
+            else:
+                repair_ok = False
+                repair_note = f"\nDNS Flush cancelled: {dec.reason}"
         return AdminActionResult(
-            ok=res.ok,
+            ok=res.ok and repair_ok,
             summary=f"Network Diagnostics:\n{res.stdout}{repair_note}" if res.ok else f"Network check error: {res.stderr}",
             verification="Executed live adapter, DNS resolution, and ICMP probe.",
         )
@@ -399,11 +423,15 @@ Write-Output "FIREWALL=$fw"
         target_arg = "Domain,Private,Public" if prof == "All" else prof
         res = PowerShellController.run_elevated(f"Set-NetFirewallProfile -Profile {target_arg} -Enabled {state}")
         after = PowerShellController.run(f"Get-NetFirewallProfile -Profile {target_arg} | Select-Object Name,Enabled | ConvertTo-Json -Compress", parse_json=True)
+        verified_state = res.ok
+        if res.ok and after.data is not None:
+            profiles = after.data if isinstance(after.data, list) else [after.data]
+            verified_state = all(bool(p.get("Enabled")) is bool(enabled) for p in profiles if isinstance(p, dict) and "Enabled" in p)
         return AdminActionResult(
-            ok=res.ok,
-            summary=f"Firewall ({prof}) set to {'Enabled' if enabled else 'Disabled'}. Current: {after.stdout}" if res.ok else f"Firewall change failed or cancelled: {res.stderr}",
+            ok=res.ok and verified_state,
+            summary=f"Firewall ({prof}) set to {'Enabled' if enabled else 'Disabled'}. Current: {after.stdout}" if (res.ok and verified_state) else f"Firewall change failed or could not be verified: {res.stderr or after.stdout}",
             data=after.data,
-            verification=f"Verified Firewall state via Get-NetFirewallProfile.",
+            verification="Verified Firewall state via Get-NetFirewallProfile.",
         )
 
     # ------------------------------------------------------------------ Software (Winget), Drivers, Event Logs, Tasks, Env
@@ -432,8 +460,9 @@ Write-Output "FIREWALL=$fw"
                 return AdminActionResult(ok=False, summary="Package name is required for winget installation.")
             if not shutil.which("winget"):
                 return AdminActionResult(ok=False, summary="winget package manager is not installed on this PC.")
-            safe_q = q.replace('"', "")
-            # Search exact/top match via winget first so we never install unknown software blindly
+            safe_q = re.sub(r"[^a-zA-Z0-9._\-\s+]", "", q).strip()
+            if not safe_q:
+                return AdminActionResult(ok=False, summary="Invalid package identifier for winget installation.")
             dec = self.permissions.check_and_confirm(
                 "winget_install",
                 f"Install free application '{safe_q}' via official Windows Package Manager (winget)",
@@ -441,15 +470,29 @@ Write-Output "FIREWALL=$fw"
             )
             if not dec.approved:
                 return AdminActionResult(ok=False, summary=dec.reason)
-            res = PowerShellController.run(
-                f'winget install "{safe_q}" --accept-package-agreements --accept-source-agreements --silent',
-                timeout=180,
-            )
+            try:
+                proc = subprocess.run(
+                    ["winget", "install", safe_q, "--accept-package-agreements", "--accept-source-agreements", "--silent"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                stdout = (proc.stdout or "").strip()
+                stderr = (proc.stderr or "").strip()
+                rc_ok = proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                return AdminActionResult(ok=False, summary=f"winget install timed out for '{safe_q}'.")
+            except OSError as exc:
+                return AdminActionResult(ok=False, summary=f"winget execution failed: {exc}")
+
             ver = self.software_manage("list_installed", safe_q)
-            ok = res.ok or ("successfully installed" in res.stdout.lower()) or ("already installed" in res.stdout.lower())
+            ok = rc_ok or ("successfully installed" in stdout.lower()) or ("already installed" in stdout.lower())
             return AdminActionResult(
                 ok=ok,
-                summary=f"winget output:\n{res.stdout[-800:]}\nVerification:\n{ver.summary}" if ok else f"winget install failed: {res.stdout[-500:]} {res.stderr[:300]}",
+                summary=f"winget output:\n{stdout[-800:]}\nVerification:\n{ver.summary}" if ok else f"winget install failed: {stdout[-500:]} {stderr[:300]}",
                 verification="Verified installation output & installed registry.",
             )
 
@@ -514,9 +557,13 @@ Write-Output "FIREWALL=$fw"
             safe_v = value.replace("'", "''")
             cmd = f"[Environment]::SetEnvironmentVariable('{safe_n}', '{safe_v}', '{sc}'); [Environment]::GetEnvironmentVariable('{safe_n}', '{sc}')"
             res = PowerShellController.run_elevated(cmd) if sc == "Machine" else PowerShellController.run(cmd, timeout=6)
+            verified = res.ok and (sc == "Machine" or res.stdout.strip() == value)
+            if sc == "Machine" and res.ok:
+                chk = PowerShellController.run(f"[Environment]::GetEnvironmentVariable('{safe_n}', 'Machine')", timeout=6)
+                verified = chk.ok and chk.stdout.strip() == value
             return AdminActionResult(
-                ok=res.ok,
-                summary=f"Set {sc} variable '{name}' and verified value." if res.ok else f"Failed setting env var: {res.stderr}",
+                ok=verified,
+                summary=f"Set {sc} variable '{name}' and verified value." if verified else f"Failed setting env var: {res.stderr or res.stdout}",
                 verification="Verified via GetEnvironmentVariable.",
             )
         return AdminActionResult(ok=False, summary=f"Unsupported env_var action '{action}'.")

@@ -204,41 +204,13 @@ class BrowserController:
 
         b_name, hwnd, win_title = found
         clean_title = re.sub(r"\s*-\s*(Brave|Microsoft.*Edge)\s*$", "", win_title, flags=re.I).strip()
-        live_url = self.active_url if self.active_hwnd == hwnd else ""
+        live_url = ""
         tabs: list[str] = []
 
         if inspect_uia:
-            try:
-                _, uia = self.uia._get_automation()
-                root = uia.GetRootElement()
-                # Locate browser HWND element cleanly without forcing foreground focus
-                cond = uia.CreatePropertyCondition(30020, hwnd) if hasattr(uia, "CreatePropertyCondition") else None  # UIA_NativeWindowHandlePropertyId
-                el = root.FindFirst(2, cond) if cond is not None else None
-                if el is not None:
-                    true_c = uia.CreateTrueCondition()
-                    nodes = el.FindAll(4, true_c)
-                    for i in range(min(nodes.Length, 180)):
-                        nd = nodes.GetElement(i)
-                        ctype = int(nd.CurrentControlType or 0)
-                        cname = (nd.CurrentName or "").strip()
-                        # TabItem = 50019
-                        if ctype == 50019 and cname:
-                            tabs.append(cname[:70])
-                        # Edit = 50004 (Address bar)
-                        elif ctype == 50004 and ("address" in cname.lower() or "search" in cname.lower()):
-                            try:
-                                mod, _ = self.uia._get_automation()
-                                val_iface = getattr(mod, "IUIAutomationValuePattern", None)
-                                if val_iface is not None:
-                                    pat = nd.GetCurrentPattern(10002)
-                                    if pat:
-                                        v = pat.QueryInterface(val_iface).CurrentValue
-                                        if v:
-                                            live_url = v if v.startswith("http") else f"https://{v}"
-                            except Exception:
-                                pass
-            except Exception as exc:
-                logger.debug("Browser UIA inspection skipped: %s", exc)
+            live_url, tabs = self.uia.inspect_browser_window(hwnd)
+        if not live_url and self.active_hwnd == hwnd and self.active_url:
+            live_url = self.active_url
 
         site = _infer_site_from_url_or_title(live_url, clean_title) or self.active_site
         self.active_browser = b_name
@@ -311,10 +283,11 @@ class BrowserController:
             return BrowserActionResult(ok=False, browser=b_name, message="Neither Brave nor Edge executable was found on this system.")
 
         target_url = url.strip()
-        if target_url and not target_url.startswith(("http://", "https://")):
+        if target_url and not target_url.startswith(("http://", "https://", "file://", "brave://", "edge://")):
             target_url = "https://" + target_url
 
-        if target_url and not self.check_internet():
+        is_local = target_url.startswith(("http://localhost", "http://127.0.0.1", "file://", "brave://", "edge://"))
+        if target_url and not is_local and not self.check_internet():
             return BrowserActionResult(
                 ok=False,
                 browser=b_name,
@@ -454,9 +427,8 @@ class BrowserController:
                 message=f"Sent media '{action}' action to {b.title()} ('{obs['title']}').",
             )
         # Fallback: global Windows media play/pause key
-        import win32api
         press_hotkey(win32con.VK_MEDIA_PLAY_PAUSE)
-        return BrowserActionResult(ok=True, browser=b, message=f"Sent Windows media play/pause signal.")
+        return BrowserActionResult(ok=True, browser=b, message="Sent Windows media play/pause signal.")
 
     def _fetch_youtube_hits(self, query: str, max_results: int = 5) -> list[SearchHit]:
         url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
@@ -507,10 +479,11 @@ class BrowserController:
         if not self.check_internet():
             return BrowserActionResult(ok=False, browser=b_name, offline=True, message="Internet connection is unavailable.")
 
-        target_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
+        target_url = url if url.startswith(("http://", "https://", "file://")) else f"https://{url}"
         timeout_ms = int(self.settings.get("browser.navigation_timeout_ms", 25000))
         headless = bool(self.settings.get("browser.headless", False))
 
+        browser_inst = None
         try:
             with sync_playwright() as p:
                 browser_inst = p.chromium.launch(
@@ -518,15 +491,18 @@ class BrowserController:
                     headless=headless,
                     args=["--disable-blink-features=AutomationControlled"],
                 )
-                context = browser_inst.new_context(viewport={"width": 1280, "height": 800})
-                page = context.new_page()
-                page.set_default_timeout(timeout_ms)
-                page.goto(target_url, wait_until="domcontentloaded")
-                page.wait_for_timeout(1200)
-                final_url = page.url
-                title = page.title()
-                html = page.content()
-                browser_inst.close()
+                try:
+                    context = browser_inst.new_context(viewport={"width": 1280, "height": 800})
+                    page = context.new_page()
+                    page.set_default_timeout(timeout_ms)
+                    page.goto(target_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(1200)
+                    final_url = page.url
+                    title = page.title()
+                    html = page.content()
+                finally:
+                    browser_inst.close()
+                    browser_inst = None
 
             soup = BeautifulSoup(html, "html.parser")
             for tag in soup(["script", "style", "noscript", "svg"]):
@@ -606,29 +582,31 @@ class BrowserController:
             try:
                 with sync_playwright() as p:
                     browser_inst = p.chromium.launch(executable_path=b_path, headless=True)
-                    context = browser_inst.new_context(
-                        user_agent=(
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                        )
-                    )
-                    page = context.new_page()
-                    page.set_default_timeout(int(self.settings.get("browser.navigation_timeout_ms", 25000)))
-                    page.goto(search_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(800)
-                    soup = BeautifulSoup(page.content(), "html.parser")
-                    for res in soup.select("li.b_algo")[:max_results]:
-                        a = res.select_one("h2 a")
-                        snip = res.select_one(".b_caption p")
-                        if a and a.get("href"):
-                            hits.append(
-                                SearchHit(
-                                    title=a.get_text(strip=True),
-                                    url=self._decode_bing_url(str(a.get("href"))),
-                                    snippet=snip.get_text(" ", strip=True) if snip else "",
-                                )
+                    try:
+                        context = browser_inst.new_context(
+                            user_agent=(
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                             )
-                    browser_inst.close()
+                        )
+                        page = context.new_page()
+                        page.set_default_timeout(int(self.settings.get("browser.navigation_timeout_ms", 25000)))
+                        page.goto(search_url, wait_until="domcontentloaded")
+                        page.wait_for_timeout(800)
+                        soup = BeautifulSoup(page.content(), "html.parser")
+                        for res in soup.select("li.b_algo")[:max_results]:
+                            a = res.select_one("h2 a")
+                            snip = res.select_one(".b_caption p")
+                            if a and a.get("href"):
+                                hits.append(
+                                    SearchHit(
+                                        title=a.get_text(strip=True),
+                                        url=self._decode_bing_url(str(a.get("href"))),
+                                        snippet=snip.get_text(" ", strip=True) if snip else "",
+                                    )
+                                )
+                    finally:
+                        browser_inst.close()
             except PlaywrightError as exc:
                 if not hits:
                     return BrowserActionResult(

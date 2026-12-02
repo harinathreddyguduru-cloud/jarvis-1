@@ -38,11 +38,16 @@ class SpeechSynthesizer:
         self.settings = settings
         self.gpu_manager = gpu_manager
         self._lock = threading.Lock()
+        self._seq_lock = threading.Lock()
+        self._speak_seq = 0
+        self._cancel_seq = 0
         self._speaking = False
         self._cancel_flag = threading.Event()
+        self._async_thread: threading.Thread | None = None
         self.active_voice_id: str = PERMANENT_VOICE_ID
         self.last_voice_used: str = ""
         self.last_error: str = ""
+        self._last_attempt_error: str = ""
         self.error_callback: Callable[[str], None] | None = None
 
         # Real-time playback echo telemetry for safe barge-in / anti-self-triggering
@@ -73,12 +78,16 @@ class SpeechSynthesizer:
         return self._speaking
 
     def stop_speaking(self) -> None:
+        with self._seq_lock:
+            self._cancel_seq = self._speak_seq
+        was_speaking = self._speaking
         self._cancel_flag.set()
         self.current_output_rms = 0.0
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        if was_speaking:
+            try:
+                sd.stop()
+            except Exception:
+                pass
 
     def _play_pcm_cancellable(self, pcm: np.ndarray, sample_rate: int) -> bool:
         """Play float32 mono PCM in ~30ms chunks so barge-in stops audio cleanly in <35ms."""
@@ -187,19 +196,21 @@ class SpeechSynthesizer:
             import av
 
             container = av.open(str(tmp_path))
-            pcm_chunks: list[np.ndarray] = []
-            sr = 24000
-            for frame in container.decode(audio=0):
-                sr = frame.sample_rate
-                arr = frame.to_ndarray()
-                if arr.ndim > 1:
-                    arr = arr[0]
-                if arr.dtype == np.int16:
-                    arr = arr.astype(np.float32) / 32768.0
-                else:
-                    arr = arr.astype(np.float32)
-                pcm_chunks.append(arr)
-            container.close()
+            try:
+                pcm_chunks: list[np.ndarray] = []
+                sr = 24000
+                for frame in container.decode(audio=0):
+                    sr = frame.sample_rate
+                    arr = frame.to_ndarray()
+                    if arr.ndim > 1:
+                        arr = arr[0]
+                    if arr.dtype == np.int16:
+                        arr = arr.astype(np.float32) / 32768.0
+                    else:
+                        arr = arr.astype(np.float32)
+                    pcm_chunks.append(arr)
+            finally:
+                container.close()
             if not pcm_chunks:
                 return None, sr
             return np.concatenate(pcm_chunks), sr
@@ -207,25 +218,47 @@ class SpeechSynthesizer:
             tmp_path.unlink(missing_ok=True)
 
     def _speak_edge_tts(self, text: str, voice: str, rate: float, volume: float) -> bool:
+        self._last_attempt_error = ""
         try:
             pcm, sr = self.synthesize_audio_chunks(text, voice=voice, rate=rate, volume=volume)
             if pcm is not None and pcm.size > 0 and not self._cancel_flag.is_set():
                 return self._play_pcm_cancellable(pcm, sr)
         except Exception as exc:
+            self._last_attempt_error = str(exc)
             logger.debug("Edge-TTS attempt failed for voice '%s': %s", voice, exc)
         return False
 
-    def speak(self, text: str, blocking: bool = True) -> None:
+    def speak(self, text: str, blocking: bool = True, _req_seq: int | None = None) -> None:
         if not self.settings.get("voice.tts_enabled", True) or not text.strip():
             return
         if not blocking:
-            threading.Thread(target=self.speak, args=(text, True), daemon=True).start()
+            with self._seq_lock:
+                self._speak_seq += 1
+                seq = self._speak_seq
+            self._async_thread = threading.Thread(
+                target=self.speak,
+                args=(text, True, seq),
+                daemon=True,
+                name="JarvisTTS",
+            )
+            self._async_thread.start()
             return
 
+        with self._seq_lock:
+            if _req_seq is None:
+                self._speak_seq += 1
+                seq = self._speak_seq
+            else:
+                seq = _req_seq
+
         with self._lock:
+            with self._seq_lock:
+                if self._cancel_seq >= seq:
+                    return
             self._cancel_flag.clear()
             self._speaking = True
             self.last_error = ""
+            self._last_attempt_error = ""
             self.last_spoken_text = text.strip()
             if self.gpu_manager is not None:
                 self.gpu_manager.set_ai_task("TTS (Speech)", "CPU")
@@ -246,8 +279,9 @@ class SpeechSynthesizer:
                         time.sleep(0.2)
 
                 if not ok and not self._cancel_flag.is_set():
+                    detail = f" ({self._last_attempt_error})" if self._last_attempt_error else ""
                     self._emit_error(
-                        f"Voice output failed: preferred voice '{voice_id}' could not synthesize speech "
+                        f"Voice output failed: preferred voice '{voice_id}' could not synthesize speech{detail} "
                         "(check internet/Edge-TTS availability; alternate voices are disabled)."
                     )
             finally:

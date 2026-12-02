@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import subprocess
@@ -26,6 +27,8 @@ class PowerShellController:
     @staticmethod
     def run(script: str, parse_json: bool = False, timeout: int = 15) -> PsResult:
         wrapped = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$ErrorActionPreference = 'Stop'; "
             "$ProgressPreference = 'SilentlyContinue'; "
             + script
@@ -67,20 +70,23 @@ class PowerShellController:
         Launch a legitimate Windows UAC prompt via Start-Process -Verb RunAs when explicitly
         authorized by the user. Never attempts to bypass UAC.
         """
-        escaped = command.replace("'", "''")
+        encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
         ps = (
-            f"$p = Start-Process -FilePath 'powershell.exe' "
-            f"-ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command {escaped}' "
-            f"-Verb RunAs -PassThru -Wait; "
-            "Write-Output $p.ExitCode"
+            "$p = Start-Process -FilePath 'powershell.exe' "
+            f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}') "
+            "-Verb RunAs -PassThru -Wait; "
+            "if ($null -eq $p -or $null -eq $p.ExitCode) { Write-Output 'NO_EXIT_CODE' } else { Write-Output $p.ExitCode }"
         )
         res = PowerShellController.run(ps, parse_json=False, timeout=timeout)
         if not res.ok:
             return res
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return PsResult(ok=False, returncode=-1, stdout=res.stdout, stderr=res.stderr or "Elevated command returned no exit code.")
         try:
-            exit_code = int(res.stdout.splitlines()[-1].strip())
-        except Exception:
-            exit_code = res.returncode
+            exit_code = int(lines[-1])
+        except ValueError:
+            return PsResult(ok=False, returncode=-1, stdout=res.stdout, stderr=res.stderr or f"Unparseable elevated exit code: {lines[-1]}")
         return PsResult(
             ok=(exit_code == 0),
             returncode=exit_code,

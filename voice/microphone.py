@@ -26,7 +26,7 @@ class MicrophoneRecorder:
     def __init__(self, sample_rate: int = 16000, frame_samples: int = 512) -> None:
         self.sample_rate = sample_rate
         self.frame_samples = frame_samples
-        self.muted = False
+        self._muted = False
         self.device_error: str = ""
 
         self._recording = False
@@ -43,6 +43,17 @@ class MicrophoneRecorder:
         self.level_callback: Callable[[float], None] | None = None
         self.waveform_callback: Callable[[list[float]], None] | None = None
         self.error_callback: Callable[[str], None] | None = None
+        self.recovery_callback: Callable[[], None] | None = None
+
+    @property
+    def muted(self) -> bool:
+        with self._lock:
+            return self._muted
+
+    @muted.setter
+    def muted(self, value: bool) -> None:
+        with self._lock:
+            self._muted = bool(value)
 
     @staticmethod
     def list_input_devices() -> list[dict]:
@@ -122,8 +133,13 @@ class MicrophoneRecorder:
     def stop_shared_stream(self) -> None:
         self._shared_stop.set()
         self._shared_running = False
-        if self._shared_thread and self._shared_thread.is_alive():
-            self._shared_thread.join(timeout=1.5)
+        with self._lock:
+            t = self._shared_thread
+        if t and t.is_alive():
+            t.join(timeout=1.5)
+        with self._lock:
+            if t is None or not t.is_alive():
+                self._shared_thread = None
 
     def _shared_loop(self) -> None:
         retry_delay = 1.0
@@ -144,9 +160,15 @@ class MicrophoneRecorder:
                     dtype="float32",
                     blocksize=self.frame_samples,
                 ) as stream:
-                    if self.device_error:
+                    had_error = bool(self.device_error)
+                    if had_error:
                         self.device_error = ""
                     self._shared_running = True
+                    if had_error and self.recovery_callback:
+                        try:
+                            self.recovery_callback()
+                        except Exception:
+                            pass
                     retry_delay = 1.0
                     while not self._shared_stop.is_set() and not self.muted:
                         data, overflowed = stream.read(self.frame_samples)
@@ -172,8 +194,10 @@ class MicrophoneRecorder:
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
         if muted:
-            if self._recording:
-                self.stop_recording()
+            with self._lock:
+                if self._recording:
+                    self.stop_recording()
+                self._frames.clear()
             if self.level_callback:
                 self.level_callback(0.0)
             if self.waveform_callback:
@@ -187,16 +211,25 @@ class MicrophoneRecorder:
                 return True
             self._frames = []
             self._recording = True
-            # If the single shared stream is running, reuse it instead of opening a second stream
+            # If the shared stream thread is running or starting up, wait briefly to avoid opening a second stream
+            if not self._shared_running and self._shared_thread and self._shared_thread.is_alive():
+                for _ in range(6):
+                    if self._shared_running or self.device_error:
+                        break
+                    time.sleep(0.05)
             if self._shared_running:
                 return True
 
             def _callback(indata, frames, time_info, status):
                 if status:
                     logger.debug("Audio input status: %s", status)
-                if self._recording and not self.muted:
-                    chunk = indata.copy().reshape(-1)
-                    self._frames.append(chunk)
+                with self._lock:
+                    if self._recording and not self._muted:
+                        chunk = indata.copy().reshape(-1)
+                        self._frames.append(chunk)
+                    else:
+                        chunk = None
+                if chunk is not None:
                     rms = float(np.sqrt(np.mean(np.square(chunk))))
                     if self.level_callback:
                         self.level_callback(min(1.0, rms * 10.0))
@@ -274,6 +307,8 @@ class MicrophoneRecorder:
                 deadline = time.monotonic() + max_seconds + 0.5
                 while time.monotonic() < deadline and not self.muted:
                     if stop_event and stop_event.is_set():
+                        break
+                    if not self._shared_running and q.empty():
                         break
                     try:
                         frame = q.get(timeout=0.25)

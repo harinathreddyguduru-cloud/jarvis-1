@@ -488,7 +488,7 @@ def resolve_settings_section(query: str) -> tuple[str, str] | None:
     if norm in SETTINGS_SECTION_URIS:
         return SETTINGS_SECTION_URIS[norm]
     for key, val in SETTINGS_SECTION_URIS.items():
-        if key in norm:
+        if re.search(rf"\b{re.escape(key)}\b", norm):
             return val
     return None
 

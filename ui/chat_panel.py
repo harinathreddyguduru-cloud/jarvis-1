@@ -80,6 +80,7 @@ class ChatPanel(QFrame):
         # Chat history browser
         self.history_view = QTextBrowser()
         self.history_view.setOpenExternalLinks(True)
+        self.history_view.document().setMaximumBlockCount(1000)
         self.history_view.setStyleSheet(
             "QTextBrowser { background-color: #080D18; border: 1px solid #1E293B; border-radius: 8px; padding: 10px; }"
         )

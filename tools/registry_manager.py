@@ -163,6 +163,8 @@ class RegistryManager:
             ["reg", "export", canonical_path, str(out), "/y"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -183,20 +185,46 @@ class RegistryManager:
         if not value_name:
             return RegistryActionResult(ok=False, summary="Registry value_name must be explicitly provided.")
 
-        rtype = winreg.REG_DWORD if value_type.upper() == "REG_DWORD" else winreg.REG_SZ
-        parsed_val: str | int = int(value_data) if rtype == winreg.REG_DWORD else str(value_data)
+        vtype_upper = value_type.strip().upper()
+        type_map = {
+            "REG_SZ": winreg.REG_SZ,
+            "REG_EXPAND_SZ": winreg.REG_EXPAND_SZ,
+            "REG_DWORD": winreg.REG_DWORD,
+        }
+        if vtype_upper not in type_map:
+            return RegistryActionResult(ok=False, summary=f"Unsupported Registry value type '{value_type}'. Use REG_SZ, REG_EXPAND_SZ, or REG_DWORD.")
+        rtype = type_map[vtype_upper]
+        if rtype == winreg.REG_DWORD:
+            try:
+                parsed_val: str | int = int(str(value_data).strip(), 0)
+            except ValueError:
+                return RegistryActionResult(ok=False, summary=f"Invalid REG_DWORD integer value: {value_data!r}")
+        else:
+            parsed_val = str(value_data)
         meaning = explain_registry_purpose(canonical, value_name)
 
         decision = self.permissions.check_and_confirm(
             "registry_modify",
-            f"Modify Windows Registry:\nKey: {canonical}\nValue Name: {value_name}\nNew Value: {parsed_val!r} ({value_type})\nPurpose: {meaning}\nAn automatic .reg backup will be created first.",
+            f"Modify Windows Registry:\nKey: {canonical}\nValue Name: {value_name}\nNew Value: {parsed_val!r} ({vtype_upper})\nPurpose: {meaning}\nAn automatic .reg backup will be created first.",
             details={"key": canonical, "value_name": value_name, "value_data": str(parsed_val)},
             affected_paths=[canonical],
         )
         if not decision.approved:
             return RegistryActionResult(ok=False, summary=decision.reason)
 
+        key_existed = False
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ):
+                key_existed = True
+        except OSError:
+            key_existed = False
+
         backup_file = self.backup_key(canonical)
+        if key_existed and not backup_file:
+            return RegistryActionResult(
+                ok=False,
+                summary=f"Refused modifying existing Registry key {canonical} because automatic .reg backup failed.",
+            )
         try:
             with winreg.CreateKey(hive, subkey) as k:
                 winreg.SetValueEx(k, value_name, 0, rtype, parsed_val)
@@ -227,7 +255,7 @@ class RegistryManager:
         if not p.exists() or p.suffix.lower() != ".reg":
             return RegistryActionResult(ok=False, summary=f"Invalid or missing .reg backup file: {p}")
         dec = self.permissions.check_and_confirm(
-            "registry_modify",
+            "registry_rollback",
             f"Restore Registry backup file: {p.name}",
             details={"backup_path": str(p)},
             affected_paths=[str(p)],
@@ -238,6 +266,8 @@ class RegistryManager:
             ["reg", "import", str(p)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

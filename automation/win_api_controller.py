@@ -81,24 +81,30 @@ class WinApiController:
     # ------------------------------------------------------------------ CoreAudio COM
     @staticmethod
     def _with_audio_endpoint(data_flow: int, fn):
-        """Invoke fn(ep) inside the current thread's COM apartment without leaking COM pointers across threads."""
-        comtypes.CoInitialize()
+        """Invoke fn(ep) inside the current thread's COM apartment without leaking COM pointers."""
+        co_init = False
         enum = None
         dev = None
         ep = None
         vol = None
         try:
+            comtypes.CoInitialize()
+            co_init = True
             enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
             dev = enum.GetDefaultAudioEndpoint(data_flow, 1)
             ep = dev.Activate(byref(IAudioEndpointVolume._iid_), CLSCTX_ALL, None)
             vol = ep.QueryInterface(IAudioEndpointVolume)
             return fn(vol)
         finally:
-            # Release COM pointers cleanly on the same thread
             vol = None
             ep = None
             dev = None
             enum = None
+            if co_init:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
 
     def get_audio_state(self, mic: bool = False) -> dict[str, Any]:
         def _read(ep):
@@ -311,16 +317,21 @@ Write-Output ("STATUS=" + $res.ToString() + "|STATE=" + $r.State.ToString())
     def set_brightness(self, value: str | int) -> SettingActionResult:
         prev = self.get_brightness()
         sval = str(value).strip().lower()
-        if prev is not None and sval.startswith("+"):
-            target = min(100, prev + int(sval[1:]))
-        elif prev is not None and sval.startswith("-"):
-            target = max(0, prev - int(sval[1:]))
-        elif prev is not None and sval in ("up", "increase"):
-            target = min(100, prev + 15)
-        elif prev is not None and sval in ("down", "decrease"):
-            target = max(0, prev - 15)
-        else:
-            target = max(0, min(100, int(float(sval.rstrip("%")))))
+        try:
+            if prev is not None and sval.startswith("+"):
+                target = min(100, prev + int(sval[1:]))
+            elif prev is not None and sval.startswith("-"):
+                target = max(0, prev - int(sval[1:]))
+            elif prev is not None and sval in ("up", "increase"):
+                target = min(100, prev + 15)
+            elif prev is not None and sval in ("down", "decrease"):
+                target = max(0, prev - 15)
+            elif sval in ("up", "increase", "down", "decrease") or sval.startswith(("+", "-")):
+                return SettingActionResult(ok=False, setting="brightness", message="Relative brightness control requires a supported laptop/internal display.")
+            else:
+                target = max(0, min(100, int(float(sval.rstrip("%")))))
+        except ValueError:
+            return SettingActionResult(ok=False, setting="brightness", message=f"Invalid brightness value: {value!r}")
 
         res = PowerShellController.run(
             f"(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1).WmiSetBrightness(1, {target})",
@@ -553,9 +564,18 @@ Write-Output ("STATUS=" + $res.ToString() + "|STATE=" + $r.State.ToString())
 
     def set_notifications(self, turn_on: bool | str) -> SettingActionResult:
         sval = str(turn_on).strip().lower()
-        target_val = 1 if sval in ("on", "true", "1", "enable", "yes") else 0
         try:
             key = r"Software\Microsoft\Windows\CurrentVersion\PushNotifications"
+            if sval == "toggle":
+                cur_val = 1
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                        cur_val, _ = winreg.QueryValueEx(k, "ToastEnabled")
+                except OSError:
+                    pass
+                target_val = 0 if cur_val else 1
+            else:
+                target_val = 1 if sval in ("on", "true", "1", "enable", "yes") else 0
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
                 winreg.SetValueEx(k, "ToastEnabled", 0, winreg.REG_DWORD, target_val)
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
@@ -576,11 +596,17 @@ Write-Output ("STATUS=" + $res.ToString() + "|STATE=" + $r.State.ToString())
     def get_setting(self, setting: str) -> SettingActionResult:
         s = setting.strip().lower().replace(" ", "_")
         if s in ("volume", "sound", "audio"):
-            st = self.get_audio_state(mic=False)
-            return SettingActionResult(ok=True, setting=s, value=st, verified=True, method_used="CoreAudio", message=f"System volume is {st['volume']}% ({'muted' if st['muted'] else 'unmuted'}).")
+            try:
+                st = self.get_audio_state(mic=False)
+                return SettingActionResult(ok=True, setting=s, value=st, verified=True, method_used="CoreAudio", message=f"System volume is {st['volume']}% ({'muted' if st['muted'] else 'unmuted'}).")
+            except Exception as exc:
+                return SettingActionResult(ok=False, setting=s, message=f"Audio device unavailable: {exc}")
         if s in ("mic", "microphone", "mic_volume"):
-            st = self.get_audio_state(mic=True)
-            return SettingActionResult(ok=True, setting=s, value=st, verified=True, method_used="CoreAudio", message=f"Microphone level is {st['volume']}% ({'muted' if st['muted'] else 'active'}).")
+            try:
+                st = self.get_audio_state(mic=True)
+                return SettingActionResult(ok=True, setting=s, value=st, verified=True, method_used="CoreAudio", message=f"Microphone level is {st['volume']}% ({'muted' if st['muted'] else 'active'}).")
+            except Exception as exc:
+                return SettingActionResult(ok=False, setting=s, message=f"Microphone endpoint unavailable: {exc}")
         if s == "brightness":
             b = self.get_brightness()
             return SettingActionResult(ok=b is not None, setting=s, value=b, verified=b is not None, method_used="WMI", message=f"Screen brightness is {b}%." if b is not None else "Brightness readout not supported on this display.")
@@ -616,9 +642,12 @@ Write-Output ("STATUS=" + $res.ToString() + "|STATE=" + $r.State.ToString())
             for p in psutil.disk_partitions():
                 if "cdrom" in p.opts.lower() or not p.fstype:
                     continue
-                u = psutil.disk_usage(p.mountpoint)
-                parts.append(f"{p.device} {round(u.free/(1024**3),1)}/{round(u.total/(1024**3),1)} GB free ({u.percent}% used)")
-            return SettingActionResult(ok=True, setting=s, value=parts, verified=True, method_used="psutil", message=" | ".join(parts))
+                try:
+                    u = psutil.disk_usage(p.mountpoint)
+                    parts.append(f"{p.device} {round(u.free/(1024**3),1)}/{round(u.total/(1024**3),1)} GB free ({u.percent}% used)")
+                except OSError:
+                    continue
+            return SettingActionResult(ok=bool(parts), setting=s, value=parts, verified=bool(parts), method_used="psutil", message=" | ".join(parts) or "No accessible disk partitions found.")
         if s in ("timezone", "time", "date"):
             res = PowerShellController.run("tzutil /g", timeout=5)
             return SettingActionResult(ok=res.ok, setting=s, value=res.stdout, verified=res.ok, method_used="tzutil", message=f"Timezone: {res.stdout}")

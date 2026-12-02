@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from core.permissions import RiskLevel
 
@@ -49,6 +49,12 @@ class ToolRegistry:
             val = args.get(req)
             if val is None or (isinstance(val, str) and not val.strip()):
                 return False, f"Tool '{name}' missing required parameter '{req}'."
+        for pname, pspec in tool.parameters.items():
+            if pname in args and args[pname] is not None and str(args[pname]).strip() != "" and pspec.startswith("int"):
+                try:
+                    int(args[pname])
+                except (TypeError, ValueError):
+                    return False, f"Tool '{name}' parameter '{pname}' must be an integer."
         return True, ""
 
     def format_for_planner(self) -> str:
@@ -161,7 +167,7 @@ class ToolRegistry:
                     f"{k}*" if k in t.required_params else k for k in t.parameters
                 )
                 risk = f"[{t.risk_level.value}] " if t.risk_level != RiskLevel.LOW else ""
-                desc = t.description.split(".", 1)[0][:110]
+                desc = t.description.split(".", 1)[0][:220]
                 lines.append(f"- {t.name}({params}): {risk}{desc}")
 
         omitted = [c for c in self.list_categories() if all(t.name not in selected_names for t in self._tools.values() if t.category == c)]

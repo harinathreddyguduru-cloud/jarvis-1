@@ -15,7 +15,7 @@ from core.verification import verify_file_exists
 def capture_screenshot(settings: SettingsManager, name: str = "capture") -> tuple[bool, Path | None, str]:
     out_dir = settings.get_data_dir() / "screenshots"
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     safe_name = "".join(c for c in name if c.isalnum() or c in ("_", "-")) or "capture"
     out_path = out_dir / f"{safe_name}_{stamp}.png"
 

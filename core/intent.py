@@ -354,8 +354,10 @@ def parse_structured_intent(
 
     # 0d. Explicit file/project-specific open ("Open settings.py", "Open the settings panel in my JARVIS application")
     m_ext_file = re.search(r"\b([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6})\b", cleaned)
-    if (m_ext_file or re.search(r"\b(in my jarvis|jarvis project|jarvis application|settings panel)\b", clow)) and re.search(
-        r"\b(open|edit|show|view|launch|chey|cheyyi)\b", clow
+    if (
+        (m_ext_file or re.search(r"\b(in my jarvis|jarvis project|jarvis application|settings panel)\b", clow))
+        and re.search(r"\b(open|edit|show|view|launch|chey|cheyyi)\b", clow)
+        and not re.search(r"\b(delete|remove|trash|erase|teeseyyi|rename|move|copy)\b", clow)
     ):
         target_name = m_ext_file.group(1) if m_ext_file else re.sub(
             r"\b(open|edit|show|view|in|my|the|jarvis|project|application|app|file|chey|cheyyi)\b",
@@ -438,9 +440,10 @@ def parse_structured_intent(
                 language_style=lang_style,
                 steps=[IntentStep(title="Mute system audio", tool="system_setting_set", args={"setting": "mute", "value": "on"})],
             )
-        m_vol = re.search(r"\b(\d{1,3})\s*%?", clow)
+        m_vol = re.search(r"\b(\d{1,3})\s*%|\b(?:to|at|level|volume|sound)\s+(\d{1,3})\b(?!\s*times\b)", clow)
         if m_vol:
-            v = str(max(0, min(100, int(m_vol.group(1)))))
+            raw_v = m_vol.group(1) or m_vol.group(2)
+            v = str(max(0, min(100, int(raw_v))))
             return IntentParseResult(
                 handled=True,
                 action="system_setting_set",
@@ -471,9 +474,10 @@ def parse_structured_intent(
 
     # Brightness direct control
     if re.search(r"\b(brightness)\b", clow):
-        m_br = re.search(r"\b(\d{1,3})\s*%?", clow)
+        m_br = re.search(r"\b(\d{1,3})\s*%|\b(?:to|at|level|brightness)\s+(\d{1,3})\b(?!\s*times\b)", clow)
         if m_br:
-            b = str(max(0, min(100, int(m_br.group(1)))))
+            raw_b = m_br.group(1) or m_br.group(2)
+            b = str(max(0, min(100, int(raw_b))))
             return IntentParseResult(
                 handled=True,
                 action="system_setting_set",
@@ -790,7 +794,13 @@ def parse_structured_intent(
 
     if is_create and not is_coding_project and (has_folder_word or has_file_word):
         location, loc_explicit = _extract_location(cleaned)
-        target_kind = "folder" if has_folder_word and not has_file_word else "file"
+        if has_folder_word and not has_file_word:
+            target_kind = "folder"
+        elif has_file_word and not has_folder_word:
+            target_kind = "file"
+        else:
+            m_first_noun = re.search(r"\b(folder|directory|dir|file|document|text\s+file|note)\b", clow_no_explorer)
+            target_kind = "folder" if (m_first_noun and m_first_noun.group(1) in ("folder", "directory", "dir")) else "file"
 
         invalid_names = {
             "create", "make", "new", "cheyyi", "chey", "cheyyandi", "pettu",

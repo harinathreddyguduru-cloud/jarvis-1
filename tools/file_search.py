@@ -129,8 +129,8 @@ class FileSearchTool:
         if ext_norm and not ext_norm.startswith("."):
             ext_norm = "." + ext_norm
 
-        # Extract explicit filename target (e.g., "settings.py") for precision scoring
-        m_fname = re.search(r"\b([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,8})\b", query.strip())
+        # Extract explicit filename target (e.g., "settings.py") for precision scoring; ignore numeric tokens like "1.2"
+        m_fname = re.search(r"\b([a-zA-Z0-9_\-]+\.[a-zA-Z][a-zA-Z0-9]{0,7})\b", query.strip())
         exact_filename = m_fname.group(1).lower() if m_fname else ""
         if exact_filename and not ext_norm and "." in exact_filename:
             # Prefer matching the exact file extension if specified in query
@@ -162,34 +162,41 @@ class FileSearchTool:
             root_depth = len(root.parts)
             for dirpath, dirnames, filenames in os.walk(root):
                 cur = Path(dirpath)
+                rel_depth = len(cur.parts) - root_depth
+                if rel_depth > effective_depth:
+                    dirnames.clear()
+                    continue
                 dirnames[:] = [
                     d for d in dirnames
-                    if d.lower() not in SKIP_DIRS and not d.startswith(".")
+                    if d.lower() not in SKIP_DIRS and not d.startswith(".") and not (cur / d).is_symlink()
                 ]
-                if len(cur.parts) - root_depth >= effective_depth:
-                    # Keep current dir files if depth == effective_depth, prune deeper descent
-                    if len(cur.parts) - root_depth > effective_depth:
-                        dirnames.clear()
-                        continue
-                    dirnames.clear()
 
                 for dname in dirnames:
                     if ext_norm or cat_exts:
                         continue
-                    full = (cur / dname).resolve()
+                    try:
+                        full = (cur / dname).resolve()
+                    except OSError:
+                        continue
                     score = self._score_name(dname, full, keywords, exact_filename or query)
                     if score >= 4:
                         pk = _norm_key(full)
                         if pk not in matches_by_path or score + 1 > matches_by_path[pk].score:
                             matches_by_path[pk] = self._to_match(full, score + 1, is_dir=True)
 
+                if rel_depth >= effective_depth:
+                    dirnames.clear()
+
                 for fname in filenames:
                     f_ext = Path(fname).suffix.lower()
-                    if ext_norm and not fname.lower().endswith(ext_norm):
+                    if ext_norm and f_ext != ext_norm:
                         continue
                     if cat_exts and f_ext not in cat_exts:
                         continue
-                    full = (cur / fname).resolve()
+                    try:
+                        full = (cur / fname).resolve()
+                    except OSError:
+                        continue
                     score = self._score_name(fname, full, keywords, exact_filename or query)
                     if score >= 4 or (not keywords and (ext_norm or cat_exts)):
                         pk = _norm_key(full)
@@ -273,6 +280,8 @@ class FileSearchTool:
                 except OSError:
                     continue
                 for item in children:
+                    if item.is_symlink():
+                        continue
                     if item.is_dir():
                         if item.name.lower() in SKIP_DIRS or item.name.startswith("."):
                             continue
@@ -291,7 +300,10 @@ class FileSearchTool:
                     continue
                 total_folders += 1
                 if len(matching_folders) < max_paths:
-                    matching_folders.append(self._to_match(item.resolve(), 10, is_dir=True))
+                    try:
+                        matching_folders.append(self._to_match(item.resolve(), 10, is_dir=True))
+                    except OSError:
+                        pass
                 continue
 
             if not item.is_file():
@@ -304,7 +316,10 @@ class FileSearchTool:
             total_files += 1
             ext_counts[ext] += 1
             if len(matching_files) < max_paths:
-                matching_files.append(self._to_match(item.resolve(), 10, is_dir=False))
+                try:
+                    matching_files.append(self._to_match(item.resolve(), 10, is_dir=False))
+                except OSError:
+                    pass
 
         matching_files.sort(key=lambda m: m.name.lower())
         matching_folders.sort(key=lambda m: m.name.lower())

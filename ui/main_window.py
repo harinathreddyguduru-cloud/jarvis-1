@@ -60,6 +60,8 @@ class MainWindow(QMainWindow):
 
         self.bridge = UiBridge()
         self._busy = False
+        self._closing = False
+        self._telemetry_inflight = threading.Lock()
 
         # Central layout
         central = QWidget()
@@ -89,13 +91,19 @@ class MainWindow(QMainWindow):
         # Wire signals
         self._connect_signals()
 
-        # Wire permission callback safely to UI thread
+        # Wire permission & backend callbacks cleanly (stored for deterministic closeEvent cleanup)
+        self._task_cb = lambda t: None if self._closing else self.bridge.task_updated.emit(t)
+        self._mic_level_cb = lambda lvl: None if self._closing else self.bridge.mic_level.emit(lvl)
+        self._mic_wave_cb = lambda bars: None if self._closing else self.bridge.waveform_bars.emit(bars)
+        self._gpu_notice_cb = lambda msg: None if self._closing else self.bridge.system_notice.emit(msg)
+        self._tts_err_cb = lambda msg: None if self._closing else self.bridge.system_notice.emit(msg)
+
         self.assistant.permissions.set_confirmation_callback(self._request_permission_from_worker)
-        self.assistant.task_manager.subscribe(lambda t: self.bridge.task_updated.emit(t))
-        self.assistant.microphone.level_callback = lambda lvl: self.bridge.mic_level.emit(lvl)
-        self.assistant.microphone.waveform_callback = lambda bars: self.bridge.waveform_bars.emit(bars)
-        self.assistant.gpu_manager.subscribe_notices(lambda msg: self.bridge.system_notice.emit(msg))
-        self.assistant.tts.error_callback = lambda msg: self.bridge.system_notice.emit(msg)
+        self.assistant.task_manager.subscribe(self._task_cb)
+        self.assistant.microphone.level_callback = self._mic_level_cb
+        self.assistant.microphone.waveform_callback = self._mic_wave_cb
+        self.assistant.gpu_manager.subscribe_notices(self._gpu_notice_cb)
+        self.assistant.tts.error_callback = self._tts_err_cb
 
         # Background reminder watcher & hands-free voice loop controller
         self.reminder_watcher = ReminderWatcher(
@@ -106,13 +114,25 @@ class MainWindow(QMainWindow):
         self.reminder_watcher.start()
 
         self.voice_controller = VoiceController(self.assistant)
-        self.voice_controller.on_state_change = lambda _st, lbl, act, col: self.bridge.listen_state.emit(lbl, act, col)
-        self.voice_controller.on_mic_status = lambda s: self.bridge.mic_status.emit(s)
-        self.voice_controller.on_recognized_text = lambda t: self.bridge.recognized_text.emit(t)
-        self.voice_controller.on_user_message = lambda t: self.bridge.user_message.emit(t)
-        self.voice_controller.on_assistant_reply = lambda d, sp: self.bridge.assistant_reply.emit(d, sp)
-        self.voice_controller.on_system_notice = lambda m: self.bridge.system_notice.emit(m)
+        self.voice_controller.on_state_change = lambda _st, lbl, act, col: None if self._closing else self.bridge.listen_state.emit(lbl, act, col)
+        self.voice_controller.on_mic_status = lambda s: None if self._closing else self.bridge.mic_status.emit(s)
+        self.voice_controller.on_recognized_text = lambda t: None if self._closing else self.bridge.recognized_text.emit(t)
+        self.voice_controller.on_user_message = lambda t: None if self._closing else self.bridge.user_message.emit(t)
+        self.voice_controller.on_assistant_reply = lambda d, sp: None if self._closing else self.bridge.assistant_reply.emit(d, sp)
+        self.voice_controller.on_system_notice = lambda m: None if self._closing else self.bridge.system_notice.emit(m)
+
+        # Sync toolbar toggles with persisted settings without triggering side effects
+        self.chat_panel.hands_free_btn.blockSignals(True)
         self.chat_panel.hands_free_btn.setChecked(self.voice_controller.hands_free_enabled)
+        self.chat_panel.hands_free_btn.setText("Hands-Free: ON" if self.voice_controller.hands_free_enabled else "Hands-Free: OFF")
+        self.chat_panel.hands_free_btn.blockSignals(False)
+
+        tts_on = bool(self.assistant.settings.get("voice.tts_enabled", True))
+        self.chat_panel.tts_btn.blockSignals(True)
+        self.chat_panel.tts_btn.setChecked(tts_on)
+        self.chat_panel.tts_btn.setText("Voice Output: ON" if tts_on else "Voice Output: OFF")
+        self.chat_panel.tts_btn.blockSignals(False)
+
         self.voice_controller.start(start_mic_stream=(os.environ.get("QT_QPA_PLATFORM") != "offscreen"))
 
         # Telemetry refresh timer (every 3s)
@@ -170,6 +190,8 @@ class MainWindow(QMainWindow):
         self.settings_panel.retry_gpu_requested.connect(self._retry_gpu_async)
 
     def _request_permission_from_worker(self, req: PermissionRequest) -> PermissionDecision:
+        if self._closing:
+            return PermissionDecision(approved=False, reason="Application closing.")
         active_task = self.assistant.task_manager.get_active_task()
         if active_task is not None:
             active_task.status = TaskStatus.WAITING_AUTHORIZATION
@@ -183,12 +205,16 @@ class MainWindow(QMainWindow):
         dec = holder.get("decision", PermissionDecision(approved=False, reason="Confirmation timed out."))
         if active_task is not None:
             active_task.authorization_note = "Authorized by user" if dec.approved else "Denied by user"
-            active_task.status = TaskStatus.EXECUTING if dec.approved else TaskStatus.FAILED
+            active_task.status = TaskStatus.EXECUTING if dec.approved else TaskStatus.RECOVERING
             self.assistant.task_manager.update_task(active_task)
         return dec
 
     def _show_permission_dialog(self, req: PermissionRequest, sync_pair: tuple) -> None:
         evt, holder = sync_pair
+        if self._closing:
+            holder["decision"] = PermissionDecision(approved=False, reason="Application closing.")
+            evt.set()
+            return
         paths_txt = "\n".join(req.affected_paths[:8])
         if len(req.affected_paths) > 8:
             paths_txt += f"\n... and {len(req.affected_paths) - 8} more"
@@ -221,7 +247,7 @@ class MainWindow(QMainWindow):
             self.chat_panel.append_message("user", text)
             self.chat_panel.append_message("assistant", "Stopped safely.")
             return
-        if self.voice_controller.state == VoiceState.EXECUTING:
+        if self.voice_controller.state in (VoiceState.EXECUTING, VoiceState.PROCESSING):
             self.chat_panel.append_message("system", "A task is currently running. Click STOP TASK or type 'Jarvis stop' to cancel it.")
             return
         self.assistant.tts.stop_speaking()
@@ -230,7 +256,7 @@ class MainWindow(QMainWindow):
     def _on_task_updated(self, task: JarvisTask) -> None:
         self.task_panel.update_task(task)
         self.dashboard.set_task_status(task.status.value)
-        if task.status.value in ("Completed", "Failed", "Cancelled"):
+        if task.status.value in ("Completed", "Failed", "Cancelled") and task.classification != "CHAT":
             self._refresh_reminders_ui()
             self.settings_panel.refresh_memories()
 
@@ -272,22 +298,41 @@ class MainWindow(QMainWindow):
         self._submit_user_command(text)
 
     def _refresh_telemetry_async(self) -> None:
+        if self._closing or not self._telemetry_inflight.acquire(blocking=False):
+            return
+
         def _job():
             try:
+                if self._closing:
+                    return
                 snap = get_system_snapshot(gpu_manager=self.assistant.gpu_manager)
-                self.bridge.telemetry_ready.emit(snap)
+                if not self._closing:
+                    self.bridge.telemetry_ready.emit(snap)
             except Exception:
                 pass
+            finally:
+                self._telemetry_inflight.release()
 
-        threading.Thread(target=_job, daemon=True).start()
+        threading.Thread(target=_job, daemon=True, name="TelemetryRefresh").start()
 
     def _on_settings_saved(self) -> None:
         self.assistant.stt.reset_for_gpu_retry()
-        self.assistant.gpu_manager.probe_startup()
         self.voice_controller.reload_settings()
+        self.chat_panel.hands_free_btn.blockSignals(True)
         self.chat_panel.hands_free_btn.setChecked(self.voice_controller.hands_free_enabled)
-        self._refresh_telemetry_async()
-        self._refresh_ai_and_voices_async()
+        self.chat_panel.hands_free_btn.setText(
+            "Hands-Free: ON" if self.voice_controller.hands_free_enabled else "Hands-Free: OFF"
+        )
+        self.chat_panel.hands_free_btn.blockSignals(False)
+
+        def _probe_and_refresh():
+            if self._closing:
+                return
+            self.assistant.gpu_manager.probe_startup()
+            self._refresh_telemetry_async()
+            self._refresh_ai_and_voices_async()
+
+        threading.Thread(target=_probe_and_refresh, daemon=True, name="SettingsProbe").start()
 
     def _retry_gpu_async(self) -> None:
         def _job():
@@ -317,6 +362,8 @@ class MainWindow(QMainWindow):
             try:
                 self.bridge.pull_progress.emit(f"Pulling {model_name}...", 5.0)
                 for evt in self.assistant.model_manager.client.pull_model(model_name):
+                    if evt.get("error"):
+                        raise RuntimeError(str(evt["error"]))
                     total = evt.get("total", 0) or 0
                     comp = evt.get("completed", 0) or 0
                     pct = (comp / total * 100.0) if total > 0 else 0.0
@@ -326,7 +373,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.bridge.pull_progress.emit(f"Pull failed: {exc}", 0.0)
 
-        threading.Thread(target=_job, daemon=True).start()
+        threading.Thread(target=_job, daemon=True, name="OllamaModelPull").start()
 
     def _test_voice_async(self) -> None:
         sample = "Hello! Sure, Downloads folder scan చేస్తున్నాను. Everything is verified and ready."
@@ -361,6 +408,31 @@ class MainWindow(QMainWindow):
             self.assistant.tts.speak(f"Reminder alert: {rem.title}", blocking=False)
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        if self._telemetry_timer.isActive():
+            self._telemetry_timer.stop()
+        self.dashboard.stop_timers()
+
+        self.assistant.task_manager.unsubscribe(self._task_cb)
+        self.assistant.gpu_manager.unsubscribe_notices(self._gpu_notice_cb)
+        self.assistant.microphone.level_callback = None
+        self.assistant.microphone.waveform_callback = None
+        self.assistant.tts.error_callback = None
+        self.voice_controller.on_state_change = None
+        self.voice_controller.on_mic_status = None
+        self.voice_controller.on_recognized_text = None
+        self.voice_controller.on_user_message = None
+        self.voice_controller.on_assistant_reply = None
+        self.voice_controller.on_system_notice = None
+
         self.reminder_watcher.stop()
         self.voice_controller.stop()
+        try:
+            self.assistant.tts.stop_speaking()
+        except Exception:
+            pass
+        try:
+            self.assistant.browser.close()
+        except Exception:
+            pass
         super().closeEvent(event)

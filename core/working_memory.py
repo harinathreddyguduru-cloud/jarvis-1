@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ class WorkingMemoryManager:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._lock = threading.RLock()
         self.state = WorkingMemoryState()
         self.load()
 
@@ -79,14 +81,17 @@ class WorkingMemoryManager:
                 if isinstance(data, dict):
                     valid_fields = {f for f in WorkingMemoryState.__dataclass_fields__}
                     filtered = {k: v for k, v in data.items() if k in valid_fields}
-                    self.state = WorkingMemoryState(**filtered)
+                    with self._lock:
+                        self.state = WorkingMemoryState(**filtered)
         except Exception as exc:
             logger.debug("WorkingMemory load skipped: %s", exc)
         return self.state
 
     def save(self) -> None:
-        self.state.updated_at = datetime.now().isoformat(timespec="seconds")
-        payload = json.dumps(asdict(self.state), ensure_ascii=False)
+        with self._lock:
+            self.state.updated_at = datetime.now().isoformat(timespec="seconds")
+            payload = json.dumps(asdict(self.state), ensure_ascii=False)
+            ts = self.state.updated_at
         try:
             with self.db._lock, self.db.connect() as conn:
                 conn.execute(
@@ -97,7 +102,7 @@ class WorkingMemoryManager:
                         payload_json=excluded.payload_json,
                         updated_at=excluded.updated_at
                     """,
-                    (self.STATE_KEY, payload, self.state.updated_at),
+                    (self.STATE_KEY, payload, ts),
                 )
                 conn.commit()
         except Exception as exc:

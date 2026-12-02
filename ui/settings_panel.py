@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import winreg
-from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -209,6 +208,7 @@ class SettingsPanel(QScrollArea):
         search_row = QHBoxLayout()
         self.mem_search_edit = QLineEdit()
         self.mem_search_edit.setPlaceholderText("Search saved memories...")
+        self.mem_search_edit.returnPressed.connect(self.refresh_memories)
         mem_search_btn = QPushButton("Search")
         mem_search_btn.clicked.connect(self.refresh_memories)
         search_row.addWidget(self.mem_search_edit, stretch=1)
@@ -222,6 +222,7 @@ class SettingsPanel(QScrollArea):
         add_mem_row = QHBoxLayout()
         self.new_mem_edit = QLineEdit()
         self.new_mem_edit.setPlaceholderText("Add a new fact or preference to remember...")
+        self.new_mem_edit.returnPressed.connect(self._add_memory)
         add_mem_btn = QPushButton("Add Memory")
         add_mem_btn.clicked.connect(self._add_memory)
         del_mem_btn = QPushButton("Delete Selected")
@@ -238,17 +239,21 @@ class SettingsPanel(QScrollArea):
         self.refresh_memories()
 
     def populate_installed_models(self, installed: list[str]) -> None:
-        defaults = ["qwen3:4b", "qwen2.5-coder:3b", "qwen2.5:3b"]
+        defaults = ["qwen3:4b", "qwen2.5-coder:3b"]
         choices = list(dict.fromkeys([*installed, *defaults]))
         for cb, key in (
             (self.main_model_cb, "ai.main_model"),
             (self.coding_model_cb, "ai.coding_model"),
             (self.fallback_model_cb, "ai.fallback_model"),
         ):
-            cur = self.settings.get(key, "")
+            saved = str(self.settings.get(key, "") or "")
+            existing_text = cb.currentText().strip()
+            # Keep user's unsaved combo edit if they changed it away from saved value
+            target_text = existing_text if (existing_text and existing_text != saved) else saved
             cb.clear()
             cb.addItems(choices)
-            cb.setCurrentText(cur)
+            if target_text:
+                cb.setCurrentText(target_text)
 
     def load_settings(self) -> None:
         self.main_model_cb.setCurrentText(self.settings.get("ai.main_model", "qwen3:4b"))
@@ -285,9 +290,15 @@ class SettingsPanel(QScrollArea):
             cb.setCurrentIndex(idx)
 
     def save_settings(self) -> None:
-        self.settings.set("ai.main_model", self.main_model_cb.currentText().strip(), persist=False)
-        self.settings.set("ai.coding_model", self.coding_model_cb.currentText().strip(), persist=False)
-        self.settings.set("ai.fallback_model", self.fallback_model_cb.currentText().strip(), persist=False)
+        main_m = self.main_model_cb.currentText().strip() or str(self.settings.get("ai.main_model", "qwen3:4b"))
+        coding_m = self.coding_model_cb.currentText().strip() or str(self.settings.get("ai.coding_model", "qwen2.5-coder:3b"))
+        fallback_m = self.fallback_model_cb.currentText().strip() or str(self.settings.get("ai.fallback_model", "qwen2.5-coder:3b"))
+        self.settings.set("ai.main_model", main_m, persist=False)
+        self.settings.set("ai.coding_model", coding_m, persist=False)
+        self.settings.set("ai.fallback_model", fallback_m, persist=False)
+        self.main_model_cb.setCurrentText(main_m)
+        self.coding_model_cb.setCurrentText(coding_m)
+        self.fallback_model_cb.setCurrentText(fallback_m)
         self.settings.set("ai.compute_device", self.compute_device_cb.currentData(), persist=False)
         self.settings.set("voice.stt_device", self.stt_device_cb.currentData(), persist=False)
 
@@ -320,15 +331,28 @@ class SettingsPanel(QScrollArea):
         self.settings.set("app.auto_start_windows", self.startup_chk.isChecked(), persist=False)
         self.settings.save()
 
-        self._apply_windows_startup(self.startup_chk.isChecked())
+        startup_err = self._apply_windows_startup(self.startup_chk.isChecked())
         self.settings_changed.emit()
-        QMessageBox.information(self, "JARVIS Settings", "Settings saved successfully.")
+        if startup_err:
+            QMessageBox.information(
+                self,
+                "JARVIS Settings",
+                f"Settings saved successfully.\n\nNote: Windows startup registration could not be updated: {startup_err}",
+            )
+        else:
+            QMessageBox.information(self, "JARVIS Settings", "Settings saved successfully.")
 
     @staticmethod
-    def _apply_windows_startup(enable: bool) -> None:
+    def _apply_windows_startup(enable: bool) -> str:
         run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
         bat_path = (PROJECT_ROOT / "launch_jarvis.bat").resolve()
         try:
+            if not enable:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_QUERY_VALUE) as rkey:
+                        winreg.QueryValueEx(rkey, "JARVIS_Assistant")
+                except FileNotFoundError:
+                    return ""
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
                 if enable:
                     winreg.SetValueEx(key, "JARVIS_Assistant", 0, winreg.REG_SZ, f'"{bat_path}"')
@@ -337,8 +361,9 @@ class SettingsPanel(QScrollArea):
                         winreg.DeleteValue(key, "JARVIS_Assistant")
                     except FileNotFoundError:
                         pass
-        except OSError:
-            pass
+            return ""
+        except OSError as exc:
+            return str(exc)
 
     def _on_pull_clicked(self) -> None:
         model_name = self.pull_target_cb.currentData()
@@ -350,11 +375,15 @@ class SettingsPanel(QScrollArea):
             f"Download '{model_name}'{size_note} via local Ollama?\n\nThis is 100% free and runs offline once downloaded.",
         )
         if reply == QMessageBox.StandardButton.Yes:
+            self.pull_btn.setEnabled(False)
             self.pull_model_requested.emit(model_name)
 
     def set_pull_progress(self, status: str, pct: float) -> None:
         self.pull_progress.setValue(max(0, min(100, int(pct))))
         self.pull_status_lbl.setText(status)
+        low = status.lower()
+        if pct >= 100.0 or "failed" in low or "error" in low or "cancel" in low:
+            self.pull_btn.setEnabled(True)
 
     def refresh_memories(self) -> None:
         self.mem_list.clear()
@@ -388,6 +417,13 @@ class SettingsPanel(QScrollArea):
     def _delete_memory(self) -> None:
         item = self.mem_list.currentItem()
         if not item:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Memory",
+            f"Delete selected local memory?\n\n{item.text()}",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
             return
         mid = int(item.data(256))
         if self.memory.delete_memory(mid):

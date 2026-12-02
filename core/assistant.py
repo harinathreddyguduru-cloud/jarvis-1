@@ -8,6 +8,7 @@ from typing import Callable
 
 from ai.coding_agent import AutonomousCodingAgent
 from ai.model_manager import ModelManager
+from ai.ollama_client import OllamaCancelled
 from ai.prompts import JARVIS_PERSONA_PROMPT
 from automation.application_control import ApplicationController
 from automation.browser_control import BrowserController
@@ -113,7 +114,7 @@ class JarvisAssistant:
             self.tts.stop_speaking()
             lang_style = detect_language_style(text)
             te = lang_style != "english"
-            task = self.task_manager.create_task(text)
+            task = self.task_manager.create_task(text, set_active=False)
             task.classification = "CANCEL"
             task.status = TaskStatus.COMPLETED
             task.current_action = "Cancelled"
@@ -129,6 +130,7 @@ class JarvisAssistant:
             )
             self.working_memory.update_plan(status="Cancelled", current_step="Stopped", next_intended="", upcoming_plan=[])
             self.task_manager.update_task(task)
+            self.conversations.add_message("assistant", task.final_response, language=lang_style)
             return task
 
         lang_style = detect_language_style(text)
@@ -151,7 +153,7 @@ class JarvisAssistant:
             cancelled = self.task_manager.cancel_active_task()
             self.tts.stop_speaking()
             te = lang_style != "english"
-            task = self.task_manager.create_task(text)
+            task = self.task_manager.create_task(text, set_active=False)
             task.classification = "CANCEL"
             task.status = TaskStatus.COMPLETED
             task.final_response = (
@@ -164,13 +166,15 @@ class JarvisAssistant:
                 if te
                 else ("Stopped the active task." if cancelled else "Nothing is running right now.")
             )
+            self.working_memory.update_plan(status="Cancelled", current_step="Stopped", next_intended="", upcoming_plan=[])
             self.task_manager.update_task(task)
+            self.conversations.add_message("assistant", task.final_response, language=lang_style)
             return task
 
         lang_mode = str(self.settings.get("voice.language_mode", "telugu_english_mix"))
 
         if turn.classification == "CHAT":
-            chat_task = self.task_manager.create_task(text)
+            chat_task = self.task_manager.create_task(text, set_active=False)
             chat_task.status = TaskStatus.UNDERSTANDING
             chat_task.classification = "CHAT"
             chat_task.active_app = turn.active_app or live_state.foreground_app
@@ -187,7 +191,13 @@ class JarvisAssistant:
         can_continue_task = (
             existing_task is not None
             and turn.classification in ("CONTINUE", "MODIFY_GOAL")
-            and existing_task.status not in (TaskStatus.CANCELLED,)
+            and not existing_task.is_cancelled
+            and existing_task.status not in (
+                TaskStatus.CANCELLED,
+                TaskStatus.EXECUTING,
+                TaskStatus.VERIFYING,
+                TaskStatus.RECOVERING,
+            )
             and len(existing_task.steps) > 0
         )
 
@@ -386,7 +396,8 @@ class JarvisAssistant:
             b for b in (post_state.browser_site or self.browser.active_site, post_state.explorer_folder or self.apps.explorer.last_folder) if b
         ) or task.active_session
         task.current_tool = ""
-        task.status = TaskStatus.FAILED if (any_failed and len(step_outputs) == 1) else TaskStatus.COMPLETED
+        all_failed = bool(tool_records) and not any(ok for _, ok, _, _ in tool_records)
+        task.status = TaskStatus.FAILED if (all_failed or (any_failed and len(step_outputs) == 1)) else TaskStatus.COMPLETED
         task.current_action = "Completed" if task.status == TaskStatus.COMPLETED else "Failed"
         task.final_response = final_reply
         task.spoken_response = format_spoken_response(text, task, tool_records, lang_style)
@@ -408,10 +419,6 @@ class JarvisAssistant:
 
         tool = failed_step.tool
         args = failed_step.args or {}
-        if tool == "system_app_open":
-            app = str(args.get("app_name", "")).strip()
-            if app:
-                return PlannedStep(title=f"Fallback launch '{app}'", tool="app_open", args={"app_name": app})
         if tool == "system_setting_set":
             setting = str(args.get("setting", "")).lower()
             uri_map = {
@@ -467,7 +474,7 @@ class JarvisAssistant:
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.25,
-                num_ctx=int(self.settings.get("ai.max_context_tokens", 3072)),
+                num_ctx=int(self.settings.get("ai.max_context_tokens", 8192)),
                 keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
                 format_json=True,
                 think=False,
@@ -481,5 +488,8 @@ class JarvisAssistant:
                     return f"{reply}\n\n{joined}"
                 return reply
             return joined
-        except Exception:
+        except OllamaCancelled:
+            raise
+        except Exception as exc:
+            logger.debug("Response synthesis fell back to tool output: %s", exc)
             return joined

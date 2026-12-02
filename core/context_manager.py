@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +38,7 @@ class ContextTracker:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._lock = threading.RLock()
         self.recent_items: list[ContextItem] = []
         self.last_created_item: ContextItem | None = None
         self.last_opened_item: ContextItem | None = None
@@ -228,25 +231,43 @@ class ContextTracker:
         found = self.find_by_name(target, expected_kind=expected_kind)
         return found[0] if found else None
 
+    def remove_item(self, path_str: str) -> None:
+        """Remove deleted paths from in-memory active context so prompts stay truthful."""
+        norm = os.path.normcase(os.path.abspath(str(path_str)))
+        with self._lock:
+            self.recent_items = [
+                it for it in self.recent_items
+                if not (it.kind in ("file", "folder") and os.path.normcase(os.path.abspath(it.path)) == norm)
+            ]
+            if self.last_created_item and os.path.normcase(os.path.abspath(self.last_created_item.path)) == norm:
+                self.last_created_item = None
+            if self.last_opened_item and os.path.normcase(os.path.abspath(self.last_opened_item.path)) == norm:
+                self.last_opened_item = None
+
     def to_prompt_summary(self) -> str:
         lines: list[str] = []
-        if self.last_created_item:
-            it = self.last_created_item
-            lines.append(f"- Last created {it.kind}: {it.name} -> {it.path}")
-        if self.last_opened_item:
-            it = self.last_opened_item
-            lines.append(f"- Last opened {it.kind}: {it.name} -> {it.path}")
-        if self.current_directory:
-            lines.append(f"- Current active directory: {self.current_directory}")
-        if self.last_browser:
-            lines.append(f"- Last browser used: {self.last_browser}")
-        if self.last_url:
-            lines.append(f"- Last website opened: {self.last_url}")
-        recent_fs = [it for it in self.recent_items if it.kind in ("file", "folder")][:5]
-        if recent_fs:
-            lines.append("- Recent files/folders:")
-            for it in recent_fs:
-                lines.append(f"  * [{it.kind}] {it.name} ({it.action}) => {it.path}")
+        with self._lock:
+            if self.last_created_item and (
+                self.last_created_item.kind not in ("file", "folder") or Path(self.last_created_item.path).exists()
+            ):
+                it = self.last_created_item
+                lines.append(f"- Last created {it.kind}: {it.name} -> {it.path}")
+            if self.last_opened_item and (
+                self.last_opened_item.kind not in ("file", "folder") or Path(self.last_opened_item.path).exists()
+            ):
+                it = self.last_opened_item
+                lines.append(f"- Last opened {it.kind}: {it.name} -> {it.path}")
+            if self.current_directory and self.current_directory.exists():
+                lines.append(f"- Current active directory: {self.current_directory}")
+            if self.last_browser:
+                lines.append(f"- Last browser used: {self.last_browser}")
+            if self.last_url:
+                lines.append(f"- Last website opened: {self.last_url}")
+            recent_fs = [it for it in self.recent_items if it.kind in ("file", "folder") and Path(it.path).exists()][:5]
+            if recent_fs:
+                lines.append("- Recent files/folders:")
+                for it in recent_fs:
+                    lines.append(f"  * [{it.kind}] {it.name} ({it.action}) => {it.path}")
         return "\n".join(lines)
 
     def clear(self) -> None:

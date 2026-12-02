@@ -18,7 +18,7 @@ from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStep, TaskStatus
 from core.tool_registry import ToolRegistry
-from core.verification import ActionVerificationStatus, verify_tool_outcome
+from core.verification import verify_tool_outcome
 from core.working_memory import WorkingMemoryManager
 from memory.conversation_manager import ConversationManager
 from memory.memory_manager import MemoryManager
@@ -181,8 +181,8 @@ class AgentRuntime:
                     model=model,
                     messages=messages,
                     temperature=0.5,
-                    num_ctx=min(num_ctx, 4096),
-                    num_predict=450,
+                    num_ctx=num_ctx,
+                    num_predict=800,
                     keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
                     format_json=False,
                     think=False,
@@ -414,7 +414,7 @@ class AgentRuntime:
                         {"role": "user", "content": repair_msg},
                     ],
                     temperature=0.05,
-                    num_ctx=min(num_ctx, 4096),
+                    num_ctx=num_ctx,
                     num_predict=260,
                     keep_alive=keep_alive,
                     format_json=True,
@@ -425,10 +425,6 @@ class AgentRuntime:
             else:
                 break
 
-        # Graceful failure if JSON stayed malformed after retry
-        clean_raw = raw.strip()
-        if clean_raw and not clean_raw.startswith("{"):
-            return AgentStepDecision(action="finish", reply=clean_raw)
         return AgentStepDecision(
             action="error",
             reply=f"Could not parse a valid structured decision after retry ({last_err}).",
@@ -588,10 +584,11 @@ class AgentRuntime:
                 return task
 
             if decision.action == "finish":
-                reply_txt = decision.reply or self._summarize_executed(user_text, tool_records, lang_mode)
-                task.status = TaskStatus.COMPLETED if not (consecutive_failures and not tool_records) else TaskStatus.FAILED
+                reply_txt = decision.reply or self._summarize_executed(user_text, tool_records, lang_mode, task=task)
+                all_failed = bool(tool_records) and not any(ok for _, ok, _, _ in tool_records)
+                task.status = TaskStatus.FAILED if (all_failed or (consecutive_failures and not tool_records)) else TaskStatus.COMPLETED
                 task.current_tool = ""
-                task.current_action = "Completed"
+                task.current_action = "Completed" if task.status == TaskStatus.COMPLETED else "Failed"
                 task.upcoming_plan = []
                 task.final_response = reply_txt
                 task.spoken_response = format_spoken_response(user_text, task, tool_records, lang_style)
@@ -815,7 +812,8 @@ class AgentRuntime:
         reason: str = "",
         force_failed: bool = False,
     ) -> JarvisTask:
-        summary = self._summarize_executed(user_text, tool_records, lang_style)
+        skip_llm = "time limit" in (reason or "").lower()
+        summary = self._summarize_executed(user_text, tool_records, lang_style, task=task, use_llm=not skip_llm)
         if reason:
             summary = f"{reason}\n\n{summary}".strip()
         all_failed = force_failed or (bool(tool_records) and not any(ok for _, ok, _, _ in tool_records))
@@ -838,6 +836,8 @@ class AgentRuntime:
         user_text: str,
         tool_records: list[tuple[str, bool, Any, str]],
         lang_mode: str,
+        task: JarvisTask | None = None,
+        use_llm: bool = True,
     ) -> str:
         if not tool_records:
             return "No actions were executed."
@@ -846,6 +846,8 @@ class AgentRuntime:
             for tool, ok, _, summary in tool_records
         ]
         joined = "\n".join(lines)
+        if not use_llm:
+            return joined
         model = self.model_manager.resolve_model(role="main")
         if not model:
             return joined
@@ -863,17 +865,20 @@ class AgentRuntime:
                     },
                 ],
                 temperature=0.2,
-                num_ctx=4096,
+                num_ctx=int(self.settings.get("ai.max_context_tokens", 8192)),
                 num_predict=300,
                 keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
                 format_json=True,
                 think=False,
+                cancel_event=task.cancel_event if task is not None else None,
                 **self.model_manager.chat_kwargs(),
             )
             obj = _extract_json_dict(raw)
             rep = str(obj.get("reply", "")).strip()
             if rep:
                 return rep
-        except Exception:
-            pass
+        except OllamaCancelled:
+            raise
+        except Exception as exc:
+            logger.debug("AgentRuntime summary synthesis fell back to deterministic summary: %s", exc)
         return joined

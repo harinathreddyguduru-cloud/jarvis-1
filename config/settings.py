@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -28,19 +30,24 @@ def resolve_path_token(raw_path: str) -> Path:
 
     home = str(Path.home())
     ws = str(PROJECT_ROOT)
-    known_map = {
-        "USER_HOME\\Desktop": str(get_known_folder("desktop")),
-        "USER_HOME/Desktop": str(get_known_folder("desktop")),
-        "USER_HOME\\Documents": str(get_known_folder("documents")),
-        "USER_HOME/Documents": str(get_known_folder("documents")),
-        "USER_HOME\\Downloads": str(get_known_folder("downloads")),
-        "USER_HOME/Downloads": str(get_known_folder("downloads")),
-        "USER_HOME\\Pictures": str(get_known_folder("pictures")),
-        "USER_HOME/Pictures": str(get_known_folder("pictures")),
-    }
-    for token, actual in known_map.items():
-        if raw_path.startswith(token):
-            rest = raw_path[len(token) :].lstrip("\\/")
+    known_map = (
+        ("user_home\\desktop", str(get_known_folder("desktop"))),
+        ("user_home/desktop", str(get_known_folder("desktop"))),
+        ("user_home\\documents", str(get_known_folder("documents"))),
+        ("user_home/documents", str(get_known_folder("documents"))),
+        ("user_home\\downloads", str(get_known_folder("downloads"))),
+        ("user_home/downloads", str(get_known_folder("downloads"))),
+        ("user_home\\pictures", str(get_known_folder("pictures"))),
+        ("user_home/pictures", str(get_known_folder("pictures"))),
+        ("user_home\\videos", str(get_known_folder("videos"))),
+        ("user_home/videos", str(get_known_folder("videos"))),
+        ("user_home\\music", str(get_known_folder("music"))),
+        ("user_home/music", str(get_known_folder("music"))),
+    )
+    low_raw = raw_path.strip().lower()
+    for token, actual in known_map:
+        if low_raw == token or low_raw.startswith(token + "\\") or low_raw.startswith(token + "/"):
+            rest = raw_path.strip()[len(token) :].lstrip("\\/")
             return (Path(actual) / rest).resolve() if rest else Path(actual).resolve()
     expanded = raw_path.replace("USER_HOME", home).replace("WORKSPACE", ws)
     return Path(expanded).resolve()
@@ -56,47 +63,54 @@ class SettingsManager:
     ) -> None:
         self.defaults_path = defaults_path
         self.user_config_path = user_config_path
+        self._lock = threading.RLock()
         self._data: dict[str, Any] = {}
         self.reload()
 
     def reload(self) -> dict[str, Any]:
-        with self.defaults_path.open("r", encoding="utf-8") as fh:
-            defaults = json.load(fh)
-        if self.user_config_path.exists():
-            try:
-                with self.user_config_path.open("r", encoding="utf-8") as fh:
-                    user_cfg = json.load(fh)
-                self._data = _deep_merge(defaults, user_cfg)
-            except (json.JSONDecodeError, OSError):
+        with self._lock:
+            with self.defaults_path.open("r", encoding="utf-8") as fh:
+                defaults = json.load(fh)
+            if self.user_config_path.exists():
+                try:
+                    with self.user_config_path.open("r", encoding="utf-8") as fh:
+                        user_cfg = json.load(fh)
+                    self._data = _deep_merge(defaults, user_cfg)
+                except (json.JSONDecodeError, OSError):
+                    self._data = defaults
+            else:
                 self._data = defaults
-        else:
-            self._data = defaults
-        return self._data
+            return self._data
 
     def save(self) -> None:
-        self.user_config_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.user_config_path.open("w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, indent=2, ensure_ascii=False)
+        with self._lock:
+            self.user_config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.user_config_path.with_suffix(f"{self.user_config_path.suffix}.tmp")
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(self._data, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, self.user_config_path)
 
     def get(self, dotted_key: str, default: Any = None) -> Any:
-        node: Any = self._data
-        for part in dotted_key.split("."):
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            else:
-                return default
-        return node
+        with self._lock:
+            node: Any = self._data
+            for part in dotted_key.split("."):
+                if isinstance(node, dict) and part in node:
+                    node = node[part]
+                else:
+                    return default
+            return node
 
     def set(self, dotted_key: str, value: Any, persist: bool = True) -> None:
-        parts = dotted_key.split(".")
-        node = self._data
-        for part in parts[:-1]:
-            if part not in node or not isinstance(node[part], dict):
-                node[part] = {}
-            node = node[part]
-        node[parts[-1]] = value
-        if persist:
-            self.save()
+        with self._lock:
+            parts = dotted_key.split(".")
+            node = self._data
+            for part in parts[:-1]:
+                if part not in node or not isinstance(node[part], dict):
+                    node[part] = {}
+                node = node[part]
+            node[parts[-1]] = value
+            if persist:
+                self.save()
 
     @property
     def data(self) -> dict[str, Any]:

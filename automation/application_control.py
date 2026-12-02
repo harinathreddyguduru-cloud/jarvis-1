@@ -70,8 +70,12 @@ PROTECTED_PROCESSES = {
     "services.exe",
     "lsass.exe",
     "svchost.exe",
-    "system",
     "dwm.exe",
+    "smss.exe",
+    "system",
+    "system idle process",
+    "registry",
+    "memory compression",
 }
 
 
@@ -375,9 +379,10 @@ class ApplicationController:
         matched: list[psutil.Process] = []
         for proc in psutil.process_iter(["pid", "name"]):
             pname = (proc.info.get("name") or "").lower()
-            if pname in PROTECTED_PROCESSES:
+            if not pname or pname in PROTECTED_PROCESSES:
                 continue
-            if any(t.lower() in pname for t in target_names):
+            p_stem = pname.removesuffix(".exe")
+            if any(pname == t.lower() or p_stem == t.lower().removesuffix(".exe") for t in target_names):
                 matched.append(proc)
 
         if not matched:
@@ -413,21 +418,21 @@ class ApplicationController:
 
     def open_folder(self, path_or_alias: str, new_window: bool = False) -> AppLaunchResult:
         folder = self.resolve_folder_shortcut(path_or_alias)
-        if (not folder.exists() or not folder.is_dir()) and any(
-            seg in str(folder).lower() for seg in ("desktop", "documents", "pictures", "downloads")
-        ):
-            from tools.locations import get_known_folder
-            for known in ("desktop", "documents", "pictures", "downloads"):
-                marker = f"\\{known}"
-                low_str = str(folder).lower()
-                if marker in low_str:
-                    idx = low_str.index(marker)
-                    tail = str(folder)[idx + len(marker) :].lstrip("\\/")
-                    base = get_known_folder(known)
-                    candidate = (base / tail).resolve() if tail else base
-                    if candidate.exists() and candidate.is_dir():
-                        folder = candidate
-                        break
+        if not folder.exists() or not folder.is_dir():
+            import re
+            m = re.match(
+                r"^[a-zA-Z]:\\Users\\[^\\]+\\(desktop|documents|pictures|downloads|videos|music)(?:\\(.*))?$",
+                str(folder),
+                flags=re.I,
+            )
+            if m:
+                from tools.locations import get_known_folder
+                known = m.group(1).lower()
+                tail = (m.group(2) or "").lstrip("\\/")
+                base = get_known_folder(known)
+                candidate = (base / tail).resolve() if tail else base
+                if candidate.exists() and candidate.is_dir():
+                    folder = candidate
 
         if not folder.exists() or not folder.is_dir():
             return AppLaunchResult(ok=False, message=f"Folder does not exist: {folder}")
@@ -463,5 +468,8 @@ class ApplicationController:
         )
         if not decision.approved:
             return AppLaunchResult(ok=False, message=decision.reason)
-        os.startfile(str(p))  # type: ignore[attr-defined]
+        try:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        except OSError as exc:
+            return AppLaunchResult(ok=False, message=f"Failed opening file '{p.name}': {exc}", target=str(p))
         return AppLaunchResult(ok=True, message=f"Opened file: {p}", target=str(p))

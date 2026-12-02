@@ -26,9 +26,8 @@ class Database:
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
         try:
+            conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
             conn.commit()
         except Exception:
@@ -39,6 +38,7 @@ class Database:
 
     def _init_schema(self) -> None:
         with self._lock, self.connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS preferences (
@@ -103,6 +103,9 @@ class Database:
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_conversations_session_id
+                ON conversations(session_id, id);
                 """
             )
             conn.commit()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +30,7 @@ class SpeechRecognizer:
     def __init__(self, settings: SettingsManager, gpu_manager=None) -> None:
         self.settings = settings
         self.gpu_manager = gpu_manager
+        self._lock = threading.RLock()
         self._model: Any = None
         self._loaded_size: str = ""
         self._loaded_device: str = ""
@@ -61,48 +63,51 @@ class SpeechRecognizer:
     def _load_model(self, model_size: str, device: str, compute_type: str) -> Any:
         from faster_whisper import WhisperModel
 
-        if device == "cuda" and self.gpu_manager is not None:
-            self.gpu_manager.register_local_cuda_dlls()
+        with self._lock:
+            if device == "cuda" and self.gpu_manager is not None:
+                self.gpu_manager.register_local_cuda_dlls()
 
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
-        self._model = model
-        self._loaded_size = model_size
-        self._loaded_device = device
-        self._loaded_compute = compute_type
-        return model
+            model = WhisperModel(model_size, device=device, compute_type=compute_type)
+            self._model = model
+            self._loaded_size = model_size
+            self._loaded_device = device
+            self._loaded_compute = compute_type
+            return model
 
     def _ensure_model(self) -> Any:
-        model_size = str(self.settings.get("voice.stt_model", "small"))
-        device, compute_type = self._resolve_target_device()
+        with self._lock:
+            model_size = str(self.settings.get("voice.stt_model", "small"))
+            device, compute_type = self._resolve_target_device()
 
-        if (
-            self._model is not None
-            and self._loaded_size == model_size
-            and self._loaded_device == device
-            and self._loaded_compute == compute_type
-        ):
-            return self._model
+            if (
+                self._model is not None
+                and self._loaded_size == model_size
+                and self._loaded_device == device
+                and self._loaded_compute == compute_type
+            ):
+                return self._model
 
-        try:
-            return self._load_model(model_size, device, compute_type)
-        except Exception as exc:
-            if device == "cuda":
-                if self.gpu_manager is not None:
-                    self.gpu_manager.report_fallback(
-                        "stt",
-                        "Whisper CUDA initialization failed; using CPU.",
-                        str(exc),
-                    )
-                else:
-                    logger.warning("CUDA Whisper load failed (%s); falling back to CPU int8.", exc)
-                return self._load_model(model_size, "cpu", "int8")
-            raise
+            try:
+                return self._load_model(model_size, device, compute_type)
+            except Exception as exc:
+                if device == "cuda":
+                    if self.gpu_manager is not None:
+                        self.gpu_manager.report_fallback(
+                            "stt",
+                            "Whisper CUDA initialization failed; using CPU.",
+                            str(exc),
+                        )
+                    else:
+                        logger.warning("CUDA Whisper load failed (%s); falling back to CPU int8.", exc)
+                    return self._load_model(model_size, "cpu", "int8")
+                raise
 
     def unload(self) -> None:
-        self._model = None
-        self._loaded_size = ""
-        self._loaded_device = ""
-        self._loaded_compute = ""
+        with self._lock:
+            self._model = None
+            self._loaded_size = ""
+            self._loaded_device = ""
+            self._loaded_compute = ""
 
     def reset_for_gpu_retry(self) -> None:
         """Unload cached model so the next transcription retries GPU after dependency/settings updates."""
@@ -136,43 +141,53 @@ class SpeechRecognizer:
         )
 
     def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> TranscriptionResult:
+        if sample_rate <= 0:
+            return TranscriptionResult(ok=False, text="", error="Invalid sample rate.")
         if audio.size < int(sample_rate * 0.25):
             return TranscriptionResult(ok=False, text="", error="Audio too short or silent.")
         rms = float(np.sqrt(np.mean(np.square(audio))))
         if rms < 0.0025:
             return TranscriptionResult(ok=False, text="", error="No speech detected (silent audio).")
 
+        audio_16k = audio.astype(np.float32, copy=False).reshape(-1)
+        if sample_rate != 16000:
+            target_len = max(1, int(round(audio_16k.size * 16000.0 / float(sample_rate))))
+            x_old = np.linspace(0.0, 1.0, num=audio_16k.size, endpoint=False)
+            x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+            audio_16k = np.interp(x_new, x_old, audio_16k).astype(np.float32)
+
         model_size = str(self.settings.get("voice.stt_model", "small"))
-        try:
-            model = self._ensure_model()
-            if self.gpu_manager is not None:
-                self.gpu_manager.set_ai_task("STT (Whisper)", self._loaded_device.upper())
+        with self._lock:
             try:
-                res = self._run_transcribe(model, audio)
+                model = self._ensure_model()
                 if self.gpu_manager is not None:
-                    label = "GPU (CUDA)" if self._loaded_device == "cuda" else "CPU"
-                    self.gpu_manager.report_gpu_success("stt", label)
-                return res
+                    self.gpu_manager.set_ai_task("STT (Whisper)", self._loaded_device.upper())
+                try:
+                    res = self._run_transcribe(model, audio_16k)
+                    if self.gpu_manager is not None:
+                        label = "GPU (CUDA)" if self._loaded_device == "cuda" else "CPU"
+                        self.gpu_manager.report_gpu_success("stt", label)
+                    return res
+                except Exception as exc:
+                    # Runtime CUDA error (e.g. missing cublas64_12.dll / cudnn64_9.dll during inference)
+                    if self._loaded_device == "cuda":
+                        if self.gpu_manager is not None:
+                            self.gpu_manager.report_fallback(
+                                "stt",
+                                "Whisper CUDA runtime error; switched to CPU fallback.",
+                                str(exc),
+                            )
+                        else:
+                            logger.warning("CUDA Whisper transcribe failed (%s); falling back to CPU int8.", exc)
+                        self.unload()
+                        cpu_model = self._load_model(model_size, "cpu", "int8")
+                        if self.gpu_manager is not None:
+                            self.gpu_manager.set_ai_task("STT (Whisper)", "CPU")
+                        return self._run_transcribe(cpu_model, audio_16k)
+                    raise
             except Exception as exc:
-                # Runtime CUDA error (e.g. missing cublas64_12.dll / cudnn64_9.dll during inference)
-                if self._loaded_device == "cuda":
-                    if self.gpu_manager is not None:
-                        self.gpu_manager.report_fallback(
-                            "stt",
-                            "Whisper CUDA runtime error; switched to CPU fallback.",
-                            str(exc),
-                        )
-                    else:
-                        logger.warning("CUDA Whisper transcribe failed (%s); falling back to CPU int8.", exc)
-                    self.unload()
-                    cpu_model = self._load_model(model_size, "cpu", "int8")
-                    if self.gpu_manager is not None:
-                        self.gpu_manager.set_ai_task("STT (Whisper)", "CPU")
-                    return self._run_transcribe(cpu_model, audio)
-                raise
-        except Exception as exc:
-            logger.error("STT transcription error: %s", exc)
-            return TranscriptionResult(ok=False, text="", error=str(exc))
-        finally:
-            if self.gpu_manager is not None:
-                self.gpu_manager.set_ai_task("Idle")
+                logger.error("STT transcription error: %s", exc)
+                return TranscriptionResult(ok=False, text="", error=str(exc))
+            finally:
+                if self.gpu_manager is not None:
+                    self.gpu_manager.set_ai_task("Idle")

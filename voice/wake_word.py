@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -44,6 +46,7 @@ class OpenWakeWordOnnx:
         self._emb_sess = None
         self._ww_sess = None
         self.available = False
+        self._lock = threading.Lock()
 
         self._raw_buf = np.zeros(0, dtype=np.float32)
         self._mel_ring: deque[np.ndarray] = deque(maxlen=160)
@@ -73,44 +76,45 @@ class OpenWakeWordOnnx:
             self.available = False
 
     def reset(self) -> None:
-        self._raw_buf = np.zeros(0, dtype=np.float32)
-        self._mel_ring.clear()
-        self._emb_ring.clear()
-        self._mel_remainder = np.zeros((0, 32), dtype=np.float32)
+        with self._lock:
+            self._raw_buf = np.zeros(0, dtype=np.float32)
+            self._mel_ring.clear()
+            self._emb_ring.clear()
+            self._mel_remainder = np.zeros((0, 32), dtype=np.float32)
 
     def feed_audio(self, chunk_f32: np.ndarray) -> float:
         """Feed arbitrary float32 mono audio; returns latest Hey JARVIS probability (0..1)."""
         if not self.available or chunk_f32.size == 0:
             return 0.0
 
-        self._raw_buf = np.concatenate([self._raw_buf, chunk_f32.astype(np.float32, copy=False)])
-        # Process in 1280-sample (80ms) steps aligned with openWakeWord framing
-        step = 1280
-        max_score = 0.0
-        while self._raw_buf.size >= step + 480:
-            block = self._raw_buf[: step + 480]
-            self._raw_buf = self._raw_buf[step:]
-            int16_scaled = np.clip(block * 32767.0, -32768.0, 32767.0).astype(np.float32)
-            mel_out = self._mel_sess.run(None, {"input": int16_scaled[None, :]})[0].squeeze()
-            mel_norm = (mel_out / 10.0) + 2.0
-            if mel_norm.ndim == 1:
-                mel_norm = mel_norm[None, :]
-            # Append first 8 mel frames (~80ms) cleanly
-            for row in mel_norm[:8]:
-                self._mel_ring.append(row)
+        with self._lock:
+            self._raw_buf = np.concatenate([self._raw_buf, chunk_f32.astype(np.float32, copy=False)])
+            # Process in 1280-sample (80ms) steps aligned with openWakeWord framing
+            step = 1280
+            max_score = 0.0
+            while self._raw_buf.size >= step + 480:
+                block = self._raw_buf[: step + 480]
+                self._raw_buf = self._raw_buf[step:]
+                int16_scaled = np.clip(block * 32767.0, -32768.0, 32767.0).astype(np.float32)
+                mel_out = self._mel_sess.run(None, {"input": int16_scaled[None, :]})[0].squeeze()
+                mel_norm = (mel_out / 10.0) + 2.0
+                if mel_norm.ndim == 1:
+                    mel_norm = mel_norm[None, :]
+                # Append first 8 mel frames (~80ms) cleanly
+                for row in mel_norm[:8]:
+                    self._mel_ring.append(row)
 
-            while len(self._mel_ring) >= 76:
-                mel_arr = np.stack(list(self._mel_ring), axis=0)
-                win = mel_arr[-76:][None, :, :, None].astype(np.float32)
-                emb = self._emb_sess.run(None, {"input_1": win})[0].squeeze()
-                self._emb_ring.append(emb)
-                if len(self._emb_ring) >= 16:
-                    feat = np.stack(list(self._emb_ring)[-16:], axis=0)[None, :, :].astype(np.float32)
-                    sc = float(self._ww_sess.run(None, {"x.1": feat})[0][0][0])
-                    if sc > max_score:
-                        max_score = sc
-                break
-        return max_score
+                if len(self._mel_ring) >= 76:
+                    mel_arr = np.stack(list(self._mel_ring), axis=0)
+                    win = mel_arr[-76:][None, :, :, None].astype(np.float32)
+                    emb = self._emb_sess.run(None, {"input_1": win})[0].squeeze()
+                    self._emb_ring.append(emb)
+                    if len(self._emb_ring) >= 16:
+                        feat = np.stack(list(self._emb_ring)[-16:], axis=0)[None, :, :].astype(np.float32)
+                        sc = float(self._ww_sess.run(None, {"x.1": feat})[0][0][0])
+                        if sc > max_score:
+                            max_score = sc
+            return max_score
 
 
 class WakeWordListener:
@@ -143,6 +147,8 @@ class WakeWordListener:
         # Lazy lightweight CPU Whisper tiny verifier ONLY for isolated short bursts (never evicts GPU small)
         self._tiny_model: Any = None
         self._tiny_lock = threading.Lock()
+        self._burst_executor: ThreadPoolExecutor | None = None
+        self._burst_inflight = threading.Lock()
 
         self._ring: deque[np.ndarray] = deque(maxlen=60)  # ~1.92s of 32ms frames
         self._burst_frames: list[np.ndarray] = []
@@ -164,7 +170,7 @@ class WakeWordListener:
 
     def _transcribe_short_burst_cpu(self, clip: np.ndarray) -> str:
         """Run isolated-burst verification strictly on CPU tiny (or fake/stub recognizer in tests)."""
-        if hasattr(self.recognizer, "_mock_name") or not self.recognizer.__class__.__name__.endswith("SpeechRecognizer"):
+        if not isinstance(self.recognizer, SpeechRecognizer):
             res = self.recognizer.transcribe(clip, sample_rate=16000)
             return res.text.strip() if res.ok else ""
 
@@ -201,10 +207,41 @@ class WakeWordListener:
             trailing = re.sub(rf"^\s*{re.escape(custom)}\b[,.:;\-\s]*", "", cleaned, flags=re.I).strip(" ,.!?")
         return True, trailing
 
-    def process_frame(self, frame_512: np.ndarray) -> WakeHit | None:
+    def _dispatch_wake(self, hit: WakeHit) -> None:
+        if self.paused or self._stop.is_set():
+            return
+        try:
+            sig = inspect.signature(self.on_wake)
+            accepts_arg = any(
+                p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+                for p in sig.parameters.values()
+            )
+        except Exception:
+            accepts_arg = True
+        if accepts_arg:
+            self.on_wake(hit)
+        else:
+            self.on_wake()
+
+    def _verify_burst_async(self, clip: np.ndarray, custom_wake: str) -> None:
+        if not self._burst_inflight.acquire(blocking=False):
+            return
+        try:
+            transcript = self._transcribe_short_burst_cpu(clip)
+            matched, trailing = self.matches_wake_phrase(transcript, custom_wake)
+            if matched and not self.paused and not self._stop.is_set():
+                self._last_wake_ts = time.monotonic()
+                self.reset_buffers()
+                self._dispatch_wake(WakeHit(wake_type="bare_jarvis", score=0.9, inline_command=trailing))
+        finally:
+            self._burst_inflight.release()
+
+    def process_frame(self, frame_512: np.ndarray, async_burst: bool = False) -> WakeHit | None:
         """
         Evaluate a single 512-sample (32ms) frame @ 16kHz on CPU.
         Returns WakeHit when triggered, otherwise None.
+        When `async_burst=True`, Whisper tiny bare-wake verification runs off the capture thread
+        and triggers `self.on_wake(hit)` asynchronously if matched.
         """
         if self.paused:
             return None
@@ -251,13 +288,18 @@ class WakeWordListener:
             elif self._silence_run_sec >= 0.32 and 0.30 <= self._speech_run_sec <= 2.2:
                 self._burst_checked = True
                 clip = np.concatenate(self._burst_frames).astype(np.float32)
-                transcript = self._transcribe_short_burst_cpu(clip)
                 custom_wake = str(self.settings.get("voice.wake_word", "jarvis"))
-                matched, trailing = self.matches_wake_phrase(transcript, custom_wake)
-                if matched:
-                    self._last_wake_ts = now
-                    self.reset_buffers()
-                    return WakeHit(wake_type="bare_jarvis", score=0.9, inline_command=trailing)
+                if async_burst and not self._stop.is_set():
+                    if self._burst_executor is None:
+                        self._burst_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="WakeBurst")
+                    self._burst_executor.submit(self._verify_burst_async, clip, custom_wake)
+                else:
+                    transcript = self._transcribe_short_burst_cpu(clip)
+                    matched, trailing = self.matches_wake_phrase(transcript, custom_wake)
+                    if matched:
+                        self._last_wake_ts = now
+                        self.reset_buffers()
+                        return WakeHit(wake_type="bare_jarvis", score=0.9, inline_command=trailing)
 
         if self._in_speech and self._silence_run_sec >= 0.55:
             self._in_speech = False
@@ -276,6 +318,17 @@ class WakeWordListener:
 
     def stop(self) -> None:
         self._stop.set()
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=1.5)
+        self._thread = None
+        ex = self._burst_executor
+        self._burst_executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     def _loop(self) -> None:
         sr = 16000
@@ -292,12 +345,9 @@ class WakeWordListener:
                         and self.settings.get("voice.wake_word_enabled", True)
                     ):
                         data, _ = stream.read(frame_samples)
-                        hit = self.process_frame(data.reshape(-1).copy())
+                        hit = self.process_frame(data.reshape(-1).copy(), async_burst=True)
                         if hit is not None:
-                            try:
-                                self.on_wake(hit)
-                            except TypeError:
-                                self.on_wake()
+                            self._dispatch_wake(hit)
                             self._stop.wait(1.0)
             except Exception as exc:
                 logger.debug("WakeWordListener error: %s", exc)

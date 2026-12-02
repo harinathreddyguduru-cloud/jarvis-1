@@ -71,6 +71,8 @@ class AudioWaveformWidget(QWidget):
         self._muted = False
 
     def set_bars(self, bars: list[float]) -> None:
+        if self._muted and max(self._bars, default=0.0) <= 0.0:
+            return
         if not bars:
             self._bars = [0.0] * 16
         else:
@@ -225,6 +227,13 @@ class DashboardPanel(QFrame):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start(1000)
         self._update_clock()
+
+    def stop_timers(self) -> None:
+        """Stop periodic UI timers cleanly on shutdown."""
+        if self._clock_timer.isActive():
+            self._clock_timer.stop()
+        if self.core_ring._timer.isActive():
+            self.core_ring._timer.stop()
 
     def _update_clock(self) -> None:
         self.clock_lbl.setText(datetime.now().strftime("%I:%M:%S %p  |  %d %b"))

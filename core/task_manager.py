@@ -75,7 +75,6 @@ class JarvisTask:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def cancel(self) -> None:
-        self.cancel_event.set()
         if self.status in (
             TaskStatus.UNDERSTANDING,
             TaskStatus.INSPECTING,
@@ -89,6 +88,7 @@ class JarvisTask:
             TaskStatus.WAITING_CONFIRMATION,
             TaskStatus.WAITING_INPUT,
         ):
+            self.cancel_event.set()
             self.status = TaskStatus.CANCELLED
             self.updated_at = datetime.now().isoformat(timespec="seconds")
 
@@ -113,7 +113,14 @@ class TaskManager:
         self._listeners: list[TaskListener] = []
 
     def subscribe(self, listener: TaskListener) -> None:
-        self._listeners.append(listener)
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def unsubscribe(self, listener: TaskListener) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def _notify(self, task: JarvisTask) -> None:
         task.touch()
@@ -123,11 +130,18 @@ class TaskManager:
             except Exception:
                 pass
 
-    def create_task(self, user_request: str) -> JarvisTask:
+    def create_task(self, user_request: str, set_active: bool = True) -> JarvisTask:
         task = JarvisTask(user_request=user_request)
         with self._lock:
             self._tasks[task.task_id] = task
-            self._active_task_id = task.task_id
+            if set_active:
+                self._active_task_id = task.task_id
+            if len(self._tasks) > 100:
+                for k in list(self._tasks.keys()):
+                    if k != self._active_task_id and k != task.task_id:
+                        self._tasks.pop(k, None)
+                        if len(self._tasks) <= 100:
+                            break
         self._notify(task)
         return task
 

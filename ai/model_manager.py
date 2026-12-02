@@ -82,7 +82,7 @@ class ModelManager:
             if role == "coding"
             else self.settings.get("ai.main_model", "qwen3:4b")
         )
-        fallback = self.settings.get("ai.fallback_model", "qwen2.5:3b")
+        fallback = self.settings.get("ai.fallback_model", "qwen2.5-coder:3b")
         main_model = self.settings.get("ai.main_model", "qwen3:4b")
 
         try:
@@ -103,6 +103,10 @@ class ModelManager:
 
     def prepare_model(self, model_name: str) -> None:
         """Unload previously loaded model if switching model or compute mode, keeping 6GB VRAM free."""
+        try:
+            self.client.timeout = float(self.settings.get("ai.request_timeout_seconds", 120))
+        except Exception:
+            pass
         cur_pref = str(self.settings.get("ai.compute_device", "auto")).lower()
         if self._last_used_model and (
             self._last_used_model != model_name

@@ -22,6 +22,7 @@ from core.tool_registry import ToolRegistry
 from memory.memory_manager import MemoryManager
 from tools.file_manager import FileManagerTool
 from tools.file_search import FileSearchTool
+from tools.locations import resolve_location
 from tools.registry_manager import RegistryManager
 from tools.reminders import ReminderManager
 from tools.system_admin import SystemAdminAgent
@@ -152,8 +153,18 @@ class ToolRouter:
         return ToolResult(ok=True, summary=f"Found {len(wins)} open windows.", data=titles)
 
     def _tool_folder_open(self, args: dict[str, Any], _) -> ToolResult:
+        raw_path = str(args.get("path", "") or args.get("folder", "")).strip()
+        if raw_path.lower() in ("", "current", "current folder", "here", "there", "this folder", "."):
+            cur_dir = self.context.current_directory if self.context else None
+            resolved, _ = resolve_location(
+                raw_path or "current",
+                workspace_dir=self.settings.get_workspace_dir(),
+                default_location=str(self.settings.get("app.default_creation_location", "desktop")),
+                current_dir=cur_dir,
+            )
+            raw_path = str(resolved)
         new_win = bool(args.get("new_window") is True or str(args.get("new_window", "")).lower() == "true")
-        res = self.apps.open_folder(str(args.get("path", "")), new_window=new_win)
+        res = self.apps.open_folder(raw_path, new_window=new_win)
         if res.ok and self.context and res.target:
             p = Path(res.target)
             self.context.record_item(p.name, "folder", str(p), "opened", location_label=p.parent.name)
@@ -463,6 +474,7 @@ class ToolRouter:
 
         res = self.file_manager.delete_to_recycle_bin([str(resolved)])
         if res["ok"] and self.context:
+            self.context.remove_item(str(resolved))
             if self.context.current_directory == resolved:
                 self.context.current_directory = resolved.parent if resolved.parent.exists() else None
         return ToolResult(ok=res["ok"], summary=res["message"], data=res, verification=res["message"])
@@ -476,11 +488,17 @@ class ToolRouter:
         if not resolved:
             return ToolResult(ok=False, summary=f"Could not find '{raw_target}' to rename.")
         ok, msg = self.file_manager.rename_file(str(resolved), new_name)
+        dst = resolved.with_name(new_name) if new_name else resolved
         if ok and self.context:
-            dst = resolved.with_name(new_name)
+            self.context.remove_item(str(resolved))
             kind = "folder" if dst.is_dir() else "file"
             self.context.record_item(dst.name, kind, str(dst), "renamed", location_label=dst.parent.name)
-        return ToolResult(ok=ok, summary=msg, verification=msg)
+        return ToolResult(
+            ok=ok,
+            summary=msg,
+            data={"path": str(dst), "old_path": str(resolved), "name": dst.name} if ok else None,
+            verification=msg,
+        )
 
     def _tool_move_item(self, args: dict[str, Any], _) -> ToolResult:
         raw_target = str(args.get("target", "")).strip()
@@ -514,10 +532,16 @@ class ToolRouter:
         if not resolved:
             return ToolResult(ok=False, summary=f"Could not find '{raw_target}' to move.")
         ok, msg = self.file_manager.move_file(str(resolved), str(dst_dir))
+        new_path = dst_dir / resolved.name
         if ok and self.context:
-            new_path = dst_dir / resolved.name
+            self.context.remove_item(str(resolved))
             self.context.record_item(new_path.name, "folder" if new_path.is_dir() else "file", str(new_path), "moved")
-        return ToolResult(ok=ok, summary=msg, verification=msg)
+        return ToolResult(
+            ok=ok,
+            summary=msg,
+            data={"path": str(new_path), "old_path": str(resolved)} if ok else None,
+            verification=msg,
+        )
 
     def _tool_copy_item(self, args: dict[str, Any], _) -> ToolResult:
         raw_target = str(args.get("target", "")).strip()
@@ -976,9 +1000,19 @@ class ToolRouter:
         return ToolResult(ok=res["ok"], summary=res["message"], verification=res.get("method", "UIA Text"))
 
     def _tool_window_manage(self, args: dict[str, Any], _) -> ToolResult:
+        act = str(args.get("action", "focus")).lower()
+        title = str(args.get("title", ""))
+        if act == "close":
+            decision = self.permissions.check_and_confirm(
+                "app_close",
+                f"Close window '{title or 'active window'}'",
+                details={"action": act, "title": title},
+            )
+            if not decision.approved:
+                return ToolResult(ok=False, summary=decision.reason)
         ok, msg = manage_window(
-            action=str(args.get("action", "focus")),
-            title_query=str(args.get("title", "")),
+            action=act,
+            title_query=title,
         )
         return ToolResult(ok=ok, summary=msg, verification=msg)
 
@@ -990,13 +1024,22 @@ class ToolRouter:
             return ToolResult(ok=True, summary=f"Typed {len(txt)} character(s).", verification="Sent Unicode keystrokes via SendInput.")
         if act == "hotkey":
             keys = str(args.get("keys", ""))
+            low_keys = keys.lower().replace(" ", "")
+            if low_keys in ("win+r", "alt+f4"):
+                perm_action = "shell_command" if low_keys == "win+r" else "app_close"
+                dec = self.permissions.check_and_confirm(perm_action, f"Send system hotkey '{keys}'", details={"keys": keys})
+                if not dec.approved:
+                    return ToolResult(ok=False, summary=dec.reason)
             send_hotkey_str(keys)
             return ToolResult(ok=True, summary=f"Pressed hotkey '{keys}'.", verification="Executed Win32 keybd_event.")
         if act == "click":
             x = args.get("x")
             y = args.get("y")
-            px = int(x) if x is not None and str(x).strip() != "" else None
-            py = int(y) if y is not None and str(y).strip() != "" else None
+            try:
+                px = int(x) if x is not None and str(x).strip() != "" else None
+                py = int(y) if y is not None and str(y).strip() != "" else None
+            except (TypeError, ValueError):
+                return ToolResult(ok=False, summary="Invalid click coordinates (x/y must be integers).")
             btn = str(args.get("button", "left")).lower()
             dbl = bool(args.get("double") is True or str(args.get("double", "")).lower() == "true")
             click_mouse(px, py, button=btn, double=dbl)
@@ -1006,6 +1049,10 @@ class ToolRouter:
                 verification="Sent Win32 mouse event.",
             )
         if act == "scroll":
-            scroll_mouse(int(args.get("clicks", -3)))
+            try:
+                clicks = int(args.get("clicks", -3))
+            except (TypeError, ValueError):
+                return ToolResult(ok=False, summary="Invalid scroll amount (clicks must be an integer).")
+            scroll_mouse(clicks)
             return ToolResult(ok=True, summary="Scrolled mouse wheel.", verification="Sent Win32 wheel event.")
         return ToolResult(ok=False, summary=f"Unsupported keyboard_mouse action '{act}'.")

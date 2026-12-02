@@ -9,6 +9,7 @@ beautifulsoup4>=4.12.0
 psutil>=6.1.0
 Send2Trash>=1.8.3
 pywin32>=308; sys_platform == "win32"
+comtypes>=1.4.0; sys_platform == "win32"
 
 # Browser & Desktop Automation
 playwright>=1.50.0
@@ -17,12 +18,12 @@ Pillow>=11.0.0
 
 # Voice (STT & TTS & Audio & Local ONNX VAD/WakeWord)
 faster-whisper>=1.1.0
+ctranslate2>=4.5.0
 onnxruntime>=1.20.0
 sounddevice>=0.5.1
 numpy>=2.1.0
-piper-tts>=1.4.0
 edge-tts>=7.0.0
-pyttsx3>=2.98
+av>=13.0.0
 
 # Testing
 pytest>=8.3.0

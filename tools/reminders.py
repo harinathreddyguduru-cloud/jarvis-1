@@ -56,14 +56,22 @@ def parse_due_datetime(text: str, now: datetime | None = None) -> datetime:
 
     target_date = (now + timedelta(days=day_offset)).date()
 
-    # Time extraction: e.g. "6 PM", "6:30 pm", "18:00", "9 am"
+    # Time extraction: e.g. "6 PM", "6:30 pm", "18:00", "at 9"
     hour, minute = 9, 0
-    m_time = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", low)
+    m_time = re.search(
+        r"(?:@|\bat\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b"
+        r"|\b(\d{1,2}):(\d{2})\s*(am|pm)?\b"
+        r"|\b(\d{1,2})\s*(am|pm)\b",
+        low,
+    )
     found_explicit_time = False
     if m_time:
-        h = int(m_time.group(1))
-        mins = int(m_time.group(2) or 0)
-        ampm = m_time.group(3)
+        if m_time.group(1) is not None:
+            h, mins, ampm = int(m_time.group(1)), int(m_time.group(2) or 0), m_time.group(3)
+        elif m_time.group(4) is not None:
+            h, mins, ampm = int(m_time.group(4)), int(m_time.group(5) or 0), m_time.group(6)
+        else:
+            h, mins, ampm = int(m_time.group(7)), 0, m_time.group(8)
         if ampm == "pm" and h < 12:
             h += 12
         elif ampm == "am" and h == 12:
@@ -170,11 +178,12 @@ class ReminderManager:
             for r in rows:
                 rem = self._row_to_reminder(r)
                 due.append(rem)
-                if rem.recurrence == "daily":
-                    next_due = (datetime.fromisoformat(rem.due_at) + timedelta(days=1)).isoformat(timespec="minutes")
-                    conn.execute("UPDATE reminders SET due_at=?, updated_at=? WHERE id=?", (next_due, now_iso, rem.id))
-                elif rem.recurrence == "weekly":
-                    next_due = (datetime.fromisoformat(rem.due_at) + timedelta(days=7)).isoformat(timespec="minutes")
+                if rem.recurrence in ("daily", "weekly"):
+                    step = timedelta(days=7 if rem.recurrence == "weekly" else 1)
+                    nxt = datetime.fromisoformat(rem.due_at) + step
+                    while nxt <= now:
+                        nxt += step
+                    next_due = nxt.isoformat(timespec="minutes")
                     conn.execute("UPDATE reminders SET due_at=?, updated_at=? WHERE id=?", (next_due, now_iso, rem.id))
                 else:
                     conn.execute("UPDATE reminders SET notified=1, updated_at=? WHERE id=?", (now_iso, rem.id))
@@ -237,6 +246,10 @@ class ReminderWatcher:
 
     def stop(self) -> None:
         self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive() and threading.current_thread() is not t:
+            t.join(timeout=2.0)
+        self._thread = None
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval_sec):

@@ -82,11 +82,22 @@ _LOCAL_OR_IMPERATIVE_IN_QUESTION_RE = re.compile(
     r"\b(my|na|naa|nenu|ivala|repu|this\s+pc|this\s+computer|this\s+folder|that\s+folder|that\s+file|"
     r"the\s+folder|the\s+file|current|running|installed|pending|desktop|documents|downloads|pictures|"
     r"photos|images|videos|files|folders|battery|cpu|ram|gpu|vram|disk|volume|brightness|bluetooth|wi-?fi|"
+    r"internet|network|slow|fix|troubleshoot|error|crash|"
     r"firewall|defender|services|processes|reminders|open|launch|create|make|delete|remove|count|list|"
     r"how\s+many\s+(?:images|photos|pictures|files|folders|videos|items)|enno|enni|search\s+(?:on|in)|"
     r"brave|edge|youtube|explorer)\b"
     r"|[A-Za-z]:\\"
     r"|\b[a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6}\b",
+    re.I,
+)
+
+CONTINUATION_CUES_RE = re.compile(
+    r"\b(it|this|that|these|those|the\s+first\s+one|first\s+(?:one|video|result|link|item|file)|"
+    r"(?:1st|2nd|3rd|4th|5th|second|third|fourth|fifth)\s+(?:one|video|result|link|item|file)?|"
+    r"previous\s+(?:file|folder|result|page)|folder\s+we\s+just|just\s+(?:created|opened|made)|"
+    r"current\s+(?:page|folder|tab|app)|same\s+(?:app|application|window|folder|tab)|"
+    r"go\s+back|back\b|continue|next\s+step|do\s+the\s+same|play\s+it|pause\s+it|"
+    r"open\s+it|search\s+there|search\s+here|move\s+that|move\s+these|close\s+it|another\s+(?:one|video|trailer|search))\b",
     re.I,
 )
 
@@ -123,16 +134,6 @@ def is_conversational_turn(user_text: str) -> bool:
         return True
 
     return False
-
-CONTINUATION_CUES_RE = re.compile(
-    r"\b(it|this|that|these|those|the\s+first\s+one|first\s+(?:one|video|result|link|item|file)|"
-    r"(?:1st|2nd|3rd|4th|5th|second|third|fourth|fifth)\s+(?:one|video|result|link|item|file)?|"
-    r"previous\s+(?:file|folder|result|page)|folder\s+we\s+just|just\s+(?:created|opened|made)|"
-    r"current\s+(?:page|folder|tab|app)|same\s+(?:app|application|window|folder|tab)|"
-    r"go\s+back|back\b|continue|next\s+step|do\s+the\s+same|play\s+it|pause\s+it|"
-    r"open\s+it|search\s+there|search\s+here|move\s+that|move\s+these|close\s+it|another\s+(?:one|video|trailer|search))\b",
-    re.I,
-)
 
 
 @dataclass
@@ -439,7 +440,7 @@ class ContinuousSessionEngine:
         if (active_app in ("brave", "edge") or st.active_browser) and re.search(
             r"\b(search|find|watch|play|look\s+up|open\s+.*video|go\s+to|navigate|google|scroll|click)\b",
             low,
-        ) and not re.search(r"\b(file|files|folder|bluetooth|wifi|volume|brightness|restart|service)\b", low):
+        ) and not re.search(r"\b(file|files|folder|resume|document|my\s+\w+|bluetooth|wifi|volume|brightness|restart|service)\b", low):
             return TurnClassification(
                 relation="same_app_task",
                 classification="CONTINUE",

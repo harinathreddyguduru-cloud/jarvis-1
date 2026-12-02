@@ -16,8 +16,12 @@ def estimate_tokens(text: str) -> int:
 def clip_text(text: str, max_chars: int = 1800, tail_keep: int = 400) -> str:
     """Trim verbose tool outputs while keeping both leading summary and trailing errors."""
     s = (text or "").strip()
+    if max_chars <= 0:
+        return ""
     if len(s) <= max_chars:
         return s
+    if max_chars <= 24:
+        return s[:max_chars]
     if tail_keep > 0 and max_chars > tail_keep + 60:
         head = max_chars - tail_keep - 28
         return f"{s[:head]}\n... [trimmed {len(s) - max_chars} chars] ...\n{s[-tail_keep:]}"
@@ -98,6 +102,12 @@ class ContextBudgetManager:
             tools_txt = clip_text(tools_txt, 2200, tail_keep=0)
             wm_txt = clip_text(wm_txt, 900, tail_keep=300)
             sys_msg = _assemble_system()
+            base_tokens = estimate_tokens(sys_msg) + estimate_tokens(user_turn) + 12
+
+        if base_tokens > budget:
+            overflow_prevented = True
+            avail_chars = max(120, int((budget - estimate_tokens(user_turn) - 16) * 3.4))
+            sys_msg = clip_text(sys_msg, avail_chars, tail_keep=0)
             base_tokens = estimate_tokens(sys_msg) + estimate_tokens(user_turn) + 12
 
         # Fit as many newest conversation turns as budget allows

@@ -29,10 +29,11 @@ class ExplorerWindowState:
 def _location_url_to_path(url: str) -> str:
     if not url:
         return ""
-    if url.lower().startswith("file:///"):
-        parsed = urlparse(url)
-        raw = unquote(parsed.path).lstrip("/").replace("/", "\\")
-        return raw
+    low = url.lower()
+    if low.startswith("file:///"):
+        return unquote(url[8:]).replace("/", "\\")
+    if low.startswith("file://"):
+        return "\\\\" + unquote(url[7:]).replace("/", "\\")
     return ""
 
 
@@ -60,10 +61,15 @@ class ExplorerSessionController:
     def get_open_windows(self) -> list[ExplorerWindowState]:
         """Inspect live File Explorer windows, current folders, and selected files via Shell.Application."""
         result: list[ExplorerWindowState] = []
-        pythoncom.CoInitialize()
+        co_init = False
         shell = None
         wins = None
+        w = None
+        doc = None
+        sel = None
         try:
+            pythoncom.CoInitialize()
+            co_init = True
             shell = win32com.client.Dispatch("Shell.Application")
             wins = shell.Windows()
             fg_hwnd = 0
@@ -93,6 +99,9 @@ class ExplorerSessionController:
                                     selected.append(sp)
                     except Exception:
                         pass
+                    finally:
+                        sel = None
+                        doc = None
                     state = ExplorerWindowState(hwnd=hwnd, path=path_str, title=title, selected_paths=selected)
                     if hwnd == fg_hwnd:
                         result.insert(0, state)
@@ -100,12 +109,21 @@ class ExplorerSessionController:
                         result.append(state)
                 except Exception:
                     continue
+                finally:
+                    w = None
         except Exception as exc:
             logger.debug("Shell.Application Windows() unavailable: %s", exc)
         finally:
+            sel = None
+            doc = None
+            w = None
             wins = None
             shell = None
-            pythoncom.CoUninitialize()
+            if co_init:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
         if result:
             top = result[0]
@@ -132,13 +150,17 @@ class ExplorerSessionController:
             return {"ok": False, "reused": False, "path": str(target), "message": f"Folder does not exist: {target}"}
 
         if not new_window:
-            pythoncom.CoInitialize()
+            co_init = False
             shell = None
             wins = None
+            chosen = None
+            w = None
+            com_result: dict[str, object] | None = None
             try:
+                pythoncom.CoInitialize()
+                co_init = True
                 shell = win32com.client.Dispatch("Shell.Application")
                 wins = shell.Windows()
-                chosen = None
                 chosen_hwnd = 0
                 prev_path = ""
                 for i in range(wins.Count):
@@ -161,35 +183,44 @@ class ExplorerSessionController:
                     if prev_path and Path(prev_path).resolve() == target:
                         self.active_hwnd = chosen_hwnd
                         self.last_folder = str(target)
-                        return {
+                        com_result = {
                             "ok": True,
                             "reused": True,
                             "hwnd": chosen_hwnd,
                             "path": str(target),
                             "message": f"Focused existing File Explorer window already showing {target}.",
                         }
-                    if prev_path and (not self.history or self.history[-1].lower() != prev_path.lower()):
-                        self.history.append(prev_path)
-                    chosen.Navigate2(str(target))
-                    time.sleep(0.45)
-                    new_loc = _location_url_to_path(str(getattr(chosen, "LocationURL", "") or ""))
-                    self.active_hwnd = chosen_hwnd
-                    self.last_folder = new_loc or str(target)
-                    if not self.history or self.history[-1].lower() != self.last_folder.lower():
-                        self.history.append(self.last_folder)
-                    return {
-                        "ok": True,
-                        "reused": True,
-                        "hwnd": chosen_hwnd,
-                        "path": self.last_folder,
-                        "message": f"Navigated existing File Explorer window to {target}.",
-                    }
+                    else:
+                        if prev_path and (not self.history or self.history[-1].lower() != prev_path.lower()):
+                            self.history.append(prev_path)
+                        chosen.Navigate2(str(target))
+                        time.sleep(0.45)
+                        new_loc = _location_url_to_path(str(getattr(chosen, "LocationURL", "") or ""))
+                        self.active_hwnd = chosen_hwnd
+                        self.last_folder = new_loc or str(target)
+                        if not self.history or self.history[-1].lower() != self.last_folder.lower():
+                            self.history.append(self.last_folder)
+                        com_result = {
+                            "ok": True,
+                            "reused": True,
+                            "hwnd": chosen_hwnd,
+                            "path": self.last_folder,
+                            "message": f"Navigated existing File Explorer window to {target}.",
+                        }
             except Exception as exc:
                 logger.debug("Explorer COM reuse fallback to startfile: %s", exc)
             finally:
+                chosen = None
+                w = None
                 wins = None
                 shell = None
-                pythoncom.CoUninitialize()
+                if co_init:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+            if com_result is not None:
+                return com_result
 
         # No open window (or user requested a new Explorer window)
         try:
@@ -213,13 +244,17 @@ class ExplorerSessionController:
 
     def go_back(self) -> dict[str, object]:
         """Navigate backward in the active File Explorer session."""
-        pythoncom.CoInitialize()
+        co_init = False
         shell = None
         wins = None
+        chosen = None
+        w = None
+        back_res: dict[str, object] | None = None
         try:
+            pythoncom.CoInitialize()
+            co_init = True
             shell = win32com.client.Dispatch("Shell.Application")
             wins = shell.Windows()
-            chosen = None
             chosen_hwnd = 0
             cur_before = ""
             for i in range(wins.Count):
@@ -242,27 +277,29 @@ class ExplorerSessionController:
                     after = _location_url_to_path(str(getattr(chosen, "LocationURL", "") or ""))
                     if after and after.lower() != cur_before.lower():
                         self.last_folder = after
-                        return {"ok": True, "path": after, "message": f"Navigated back to {after}."}
+                        back_res = {"ok": True, "path": after, "message": f"Navigated back to {after}."}
                 except Exception:
                     pass
-                # Fallback to tracked folder stack
-                if len(self.history) >= 2:
+                if back_res is None and len(self.history) >= 2:
                     self.history.pop()
                     prev = self.history[-1]
                     chosen.Navigate2(prev)
                     time.sleep(0.4)
                     self.last_folder = prev
-                    return {"ok": True, "path": prev, "message": f"Navigated back to {prev}."}
+                    back_res = {"ok": True, "path": prev, "message": f"Navigated back to {prev}."}
         except Exception as exc:
             logger.debug("Explorer go_back error: %s", exc)
         finally:
+            chosen = None
+            w = None
             wins = None
             shell = None
-            pythoncom.CoUninitialize()
+            if co_init:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
 
-        if len(self.history) >= 2:
-            self.history.pop()
-            prev = self.history[-1]
-            self.last_folder = prev
-            return {"ok": True, "path": prev, "message": f"Navigated back to {prev}."}
-        return {"ok": False, "path": "", "message": "No previous File Explorer folder in session history to go back to."}
+        if back_res is not None:
+            return back_res
+        return {"ok": False, "path": "", "message": "No active File Explorer window or navigation history available to go back."}

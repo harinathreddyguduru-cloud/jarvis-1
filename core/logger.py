@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 from typing import Any
 
 from config.settings import PROJECT_ROOT
@@ -16,6 +16,7 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 _INITIALIZED = False
+_ACTION_LOG_LOCK = threading.Lock()
 
 
 def setup_logging(level: int = logging.INFO) -> logging.Logger:
@@ -65,5 +66,7 @@ def log_action(
         "details": details or {},
     }
     action_log = LOGS_DIR / "actions.jsonl"
-    with action_log.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with _ACTION_LOG_LOCK:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        with action_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")

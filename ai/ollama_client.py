@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Generator
@@ -101,10 +102,12 @@ class OllamaClient:
         self,
         model_name: str,
         progress_cb: Callable[[str, float], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         """Stream model pull progress from Ollama."""
         try:
-            with httpx.Client(timeout=None) as client:
+            stream_timeout = httpx.Timeout(300.0, connect=10.0, read=120.0)
+            with httpx.Client(timeout=stream_timeout) as client:
                 with client.stream(
                     "POST",
                     f"{self.base_url}/api/pull",
@@ -112,9 +115,16 @@ class OllamaClient:
                 ) as resp:
                     resp.raise_for_status()
                     for line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise OllamaCancelled(f"Model pull cancelled for '{model_name}'.")
                         if not line:
                             continue
-                        evt = json.loads(line)
+                        try:
+                            evt = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if evt.get("error"):
+                            raise OllamaError(f"Ollama pull error for '{model_name}': {evt['error']}")
                         status = evt.get("status", "")
                         total = evt.get("total", 0) or 0
                         completed = evt.get("completed", 0) or 0
@@ -122,6 +132,8 @@ class OllamaClient:
                         if progress_cb:
                             progress_cb(status, pct)
                         yield evt
+        except OllamaCancelled:
+            raise
         except httpx.HTTPError as exc:
             raise OllamaError(f"Failed to pull model '{model_name}': {exc}") from exc
 
@@ -152,63 +164,85 @@ class OllamaClient:
             options["num_gpu"] = num_gpu
 
         use_stream = cancel_event is not None
+        req_messages = [dict(m) for m in messages]
+        # On installed Ollama + Qwen3:
+        # - For free-text replies (format_json=False), top-level think=false leaks raw <think> text
+        #   into message.content; using /no_think without think=false keeps thinking separate.
+        # - For JSON mode (format_json=True), think=false + format=json yields immediate valid JSON.
+        is_qwen3 = "qwen3" in model.lower()
+        if think is False and is_qwen3 and not format_json and req_messages:
+            for idx in range(len(req_messages) - 1, -1, -1):
+                if req_messages[idx].get("role") in ("user", "system"):
+                    txt = str(req_messages[idx].get("content", ""))
+                    if "/no_think" not in txt:
+                        req_messages[idx]["content"] = f"{txt.rstrip()}\n/no_think"
+                    break
+
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": req_messages,
             "stream": use_stream,
             "keep_alive": keep_alive,
             "options": options,
         }
         if format_json:
             payload["format"] = "json"
-        if think is not None and "qwen3" in model.lower():
+        if is_qwen3 and (think is True or (think is False and format_json)):
             payload["think"] = think
 
         if gpu_manager is not None:
             dev_label = "CPU" if num_gpu == 0 else "GPU"
             gpu_manager.set_ai_task(f"LLM ({model})", dev_label)
 
-        def _post_once(req_payload: dict[str, Any]) -> str:
-            if not req_payload.get("stream"):
-                with httpx.Client(timeout=self.timeout) as client:
-                    resp = client.post(f"{self.base_url}/api/chat", json=req_payload)
-                    if resp.status_code == 400 and "think" in req_payload:
-                        req_payload.pop("think", None)
-                        resp = client.post(f"{self.base_url}/api/chat", json=req_payload)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    return (data.get("message", {}) or {}).get("content", "").strip()
-
-            # Streaming path enables rapid cancellation between token chunks
+        def _read_stream(stream_req: dict[str, Any]) -> tuple[str, bool]:
             stream_timeout = httpx.Timeout(self.timeout, connect=10.0, read=self.timeout)
             chunks: list[str] = []
             with httpx.Client(timeout=stream_timeout) as client:
-                with client.stream("POST", f"{self.base_url}/api/chat", json=req_payload) as resp:
-                    if resp.status_code == 400 and "think" in req_payload:
-                        req_payload.pop("think", None)
-                        with client.stream("POST", f"{self.base_url}/api/chat", json=req_payload) as resp2:
-                            resp2.raise_for_status()
-                            for line in resp2.iter_lines():
-                                if cancel_event is not None and cancel_event.is_set():
-                                    raise OllamaCancelled("Task cancelled during Ollama inference.")
-                                if not line:
-                                    continue
-                                evt = json.loads(line)
-                                msg_part = (evt.get("message") or {}).get("content", "")
-                                if msg_part:
-                                    chunks.append(msg_part)
-                            return "".join(chunks).strip()
+                with client.stream("POST", f"{self.base_url}/api/chat", json=stream_req) as resp:
+                    if resp.status_code == 400 and "think" in stream_req:
+                        return "", True
                     resp.raise_for_status()
                     for line in resp.iter_lines():
                         if cancel_event is not None and cancel_event.is_set():
                             raise OllamaCancelled("Task cancelled during Ollama inference.")
                         if not line:
                             continue
-                        evt = json.loads(line)
+                        try:
+                            evt = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
                         msg_part = (evt.get("message") or {}).get("content", "")
                         if msg_part:
                             chunks.append(msg_part)
-            return "".join(chunks).strip()
+            return "".join(chunks).strip(), False
+
+        def _strip_thinking_tags(text: str) -> str:
+            if not text:
+                return ""
+            cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+            if "</think>" in cleaned:
+                cleaned = cleaned.rsplit("</think>", 1)[1]
+            return cleaned.strip()
+
+        def _post_once(req_payload: dict[str, Any]) -> str:
+            req_copy = dict(req_payload)
+            if not req_copy.get("stream"):
+                with httpx.Client(timeout=self.timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=req_copy)
+                    if resp.status_code == 400 and "think" in req_copy:
+                        req_copy.pop("think", None)
+                        resp = client.post(f"{self.base_url}/api/chat", json=req_copy)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    raw_out = (data.get("message", {}) or {}).get("content", "")
+                    return _strip_thinking_tags(raw_out)
+
+            # Streaming path enables rapid cancellation between token chunks without nested streams
+            out, retry_no_think = _read_stream(req_copy)
+            if retry_no_think:
+                req_copy.pop("think", None)
+                out, _ = _read_stream(req_copy)
+            return _strip_thinking_tags(out)
 
         try:
             content = _post_once(payload)
@@ -224,13 +258,13 @@ class OllamaClient:
         except OllamaCancelled:
             raise
         except httpx.HTTPError as exc:
-            # Only attempt CPU fallback on server/GPU runner failure (HTTP 5xx), not connect/404 errors
+            # Only attempt CPU fallback on server/GPU runner failure (HTTP 5xx), not timeouts or connect/404 errors
             status_code = getattr(getattr(exc, "response", None), "status_code", 0)
             should_retry_cpu = (
                 num_gpu != 0
                 and gpu_manager is not None
                 and gpu_manager.should_use_gpu("llm")
-                and (status_code >= 500 or isinstance(exc, httpx.ReadTimeout))
+                and status_code >= 500
                 and not (cancel_event is not None and cancel_event.is_set())
             )
             if should_retry_cpu:
