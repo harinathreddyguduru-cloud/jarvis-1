@@ -39,10 +39,13 @@ _PURE_CHAT_GREETING_RE = re.compile(
     r"|(?:ela\s+unn(?:av|avu|aru)|bagunn(?:ava|ara)|em\s+chesthunn(?:av|aru)|em\s+sangathi|baagunnava)"
     r"|(?:who\s+are\s+you|what\s+(?:is\s+your\s+name|can\s+you\s+do)|nee\s+peru\s+enti|nuvvu\s+evaru)"
     r"|(?:thank(?:\s+you|\s*s)|dhanyavadalu|thanks\s+a\s+lot|thank\s+you\s+(?:so\s+much|bro|ra|andi))"
+    r"|(?:nuvvu\s+super|you\s+are\s+(?:awesome|great|the\s+best))"
     r"|(?:ok(?:ay)?|cool|nice|great|awesome|super|super\s+ra|good\s+job|well\s+done|got\s+it|bye|good\s*bye|see\s+you)"
     r"|(?:tell\s+me\s+(?:a\s+)?joke|(?:oka\s+)?joke\s+chepp(?:u|andi))"
     r"|(?:నమస్కారం|బాగున్నావా|బాగున్నారా|నీ\s+పేరు\s+ఏమిటి|ధన్యవాదాలు|ఏం\s+చేస్తున్నావు)"
-    r")(?:\s+(?:ra|andi|bro|sir|mate|today|now))*\s*[!.,?]*$",
+    r")(?:\s+(?:ra|andi|bro|sir|mate|today|now))*"
+    r"(?:[,.\s!?]+(?:bagunn(?:ava|ara)|ela\s+unn(?:av|avu|aru)|nuvvu\s+super|thank(?:\s+you|\s*s)|ra|andi|bro))*"
+    r"\s*[!.,?]*$",
     re.I,
 )
 
@@ -124,15 +127,7 @@ def is_conversational_turn(user_text: str) -> bool:
     if _CONCEPTUAL_QUESTION_RE.search(cleaned_no_name) and not _LOCAL_OR_IMPERATIVE_IN_QUESTION_RE.search(cleaned_no_name):
         return True
 
-    # General short conversational chat with zero computer/action cues (and not a pending/pronoun command)
-    if (
-        not _ACTION_OR_SYSTEM_CUE_RE.search(cleaned_no_name)
-        and not CONTINUATION_CUES_RE.search(cleaned_no_name)
-        and not re.search(r"\b(it|that|this|idhi|adhi|daani|daanini)\b", cleaned_no_name, re.I)
-        and len(cleaned_no_name.split()) <= 10
-    ):
-        return True
-
+    # Subtle or indirect inputs flow to CognitiveEngine rather than keyword guesses.
     return False
 
 
@@ -393,7 +388,7 @@ class ContinuousSessionEngine:
                 reason="User selected one of the pending choices.",
             )
 
-        # 2b. Pure conversational chat / greeting / general knowledge query -> zero tools!
+        # 2b. Unambiguous pure greeting / general conceptual Q&A -> CHAT without tools
         if is_conversational_turn(user_text):
             return TurnClassification(
                 relation="chat",
@@ -405,7 +400,35 @@ class ContinuousSessionEngine:
                 reason="Pure conversation or general knowledge query requiring no computer tools.",
             )
 
-        # 3. Direct contextual / pronoun / active-app navigation cues (fast deterministic continuity)
+        has_active_workflow = bool(active_task and active_task.steps) or bool(wm_goal)
+
+        # 3. Reasoning-first turn classification when local LLM is active & workflow exists
+        if has_active_workflow:
+            llm_result = self._classify_with_llm(
+                user_text=user_text,
+                active_task=active_task,
+                working_memory=working_memory,
+                conversation_summary=conversation_summary,
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                model_manager=model_manager,
+            )
+            if llm_result is not None:
+                return llm_result
+
+        if not has_active_workflow:
+            return TurnClassification(
+                relation="new_task",
+                classification="NEW_TASK",
+                updated_goal=user_text.strip(),
+                active_app=active_app,
+                active_site=active_site,
+                active_folder=active_folder,
+                reason="No prior active workflow; routing to CognitiveEngine / AgentRuntime.",
+            )
+
+        # 4. Offline continuity fallbacks (used ONLY when Ollama is offline or returned invalid JSON)
         if CONTINUATION_CUES_RE.search(low):
             return TurnClassification(
                 relation="continuation",
@@ -414,7 +437,7 @@ class ContinuousSessionEngine:
                 active_app=active_app,
                 active_site=active_site,
                 active_folder=active_folder,
-                reason="Contextual reference or workflow continuation cue detected.",
+                reason="Offline contextual reference continuity.",
             )
 
         last_step_tool = active_task.steps[-1].tool if (active_task and active_task.steps) else ""
@@ -434,7 +457,7 @@ class ContinuousSessionEngine:
                 updated_goal=wm_goal or user_text,
                 active_app="explorer",
                 active_folder=active_folder,
-                reason="Folder navigation within active File Explorer session.",
+                reason="Offline Explorer folder continuity.",
             )
 
         if (active_app in ("brave", "edge") or st.active_browser) and re.search(
@@ -447,21 +470,7 @@ class ContinuousSessionEngine:
                 updated_goal=wm_goal or user_text,
                 active_app=st.active_browser or active_app,
                 active_site=active_site,
-                reason=f"Web/search action within active {st.active_browser or active_app} session.",
-            )
-
-        has_active_workflow = bool(active_task and active_task.steps) or bool(wm_goal)
-
-        # 4. Clearly independent greeting or brand-new explicit system app launch when not referencing active session
-        if not has_active_workflow:
-            return TurnClassification(
-                relation="new_task",
-                classification="NEW_TASK",
-                updated_goal=user_text.strip(),
-                active_app=active_app,
-                active_site=active_site,
-                active_folder=active_folder,
-                reason="No prior active workflow; treating as new task.",
+                reason=f"Offline browser continuity in {st.active_browser or active_app}.",
             )
 
         if re.search(r"\b(open|launch|start|run|chey\w*|vellandi|vellali|chudali)\b", low):
@@ -481,24 +490,9 @@ class ContinuousSessionEngine:
                     active_app=sys_hit.canonical_id,
                     active_site=active_site,
                     active_folder=active_folder,
-                    reason=f"Explicit launch of distinct Windows system tool '{sys_hit.display_name}'.",
+                    reason=f"Offline explicit launch of distinct Windows tool '{sys_hit.display_name}'.",
                 )
 
-        # 5. Structured LLM Classification using active goal + working state + recent actions + conversation summary
-        llm_result = self._classify_with_llm(
-            user_text=user_text,
-            active_task=active_task,
-            working_memory=working_memory,
-            conversation_summary=conversation_summary,
-            active_app=active_app,
-            active_site=active_site,
-            active_folder=active_folder,
-            model_manager=model_manager,
-        )
-        if llm_result is not None:
-            return llm_result
-
-        # 6. Structured Context Heuristic Recovery (works without explicit continuation keywords!)
         if re.search(r"\b(bluetooth|wifi|wi-fi|volume|brightness|defender|firewall|restart|shut\s*down)\b", low):
             return TurnClassification(
                 relation="new_task",
@@ -583,11 +577,18 @@ class ContinuousSessionEngine:
         elif active_task and active_task.steps:
             recent_acts = "; ".join(f"{s.tool}({s.status.value})" for s in active_task.steps[-4:])
 
+        wm_files = ""
+        if wm_state and getattr(wm_state, "recent_files", None):
+            wm_files = "; ".join(
+                f"{f.get('name')} ({f.get('provenance', f.get('action'))})"
+                for f in wm_state.recent_files[:3] if not f.get("deleted")
+            )
         ctx_block = (
             f"Active goal: {active_goal or '(none)'}\n"
             f"Execution state: {exec_status}\n"
             f"Recent actions: {recent_acts or '(none)'}\n"
-            f"Current app/window: {active_app or 'Desktop'} | title='{self.state.foreground_title[:60]}'\n"
+            + (f"Tracked artifacts: {wm_files}\n" if wm_files else "")
+            + f"Current app/window: {active_app or 'Desktop'} | title='{self.state.foreground_title[:60]}'\n"
             f"Browser context: site={active_site or 'none'} url={self.state.browser_url[:80]}\n"
             f"Filesystem/Explorer folder: {active_folder or 'none'}\n"
             + (f"Conversation summary:\n{conversation_summary[:500]}\n" if conversation_summary else "")

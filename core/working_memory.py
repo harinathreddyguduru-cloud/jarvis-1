@@ -33,6 +33,19 @@ def _norm_path_key(path_str: str) -> str:
         return path_str.strip().lower()
 
 
+def _infer_provenance(action: str) -> str:
+    act = (action or "").strip().lower()
+    if act == "created":
+        return "created_by_jarvis"
+    if act == "opened":
+        return "opened_by_jarvis"
+    if act in ("modified", "renamed", "moved", "copied"):
+        return "modified_by_jarvis"
+    if act == "selected":
+        return "selected_by_user"
+    return "observed_existing"
+
+
 @dataclass
 class WorkingMemoryState:
     task_id: str = ""
@@ -54,6 +67,11 @@ class WorkingMemoryState:
     recent_observations: list[str] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # Phase 3 provenance, goal-history, and failure-strategy memory
+    observed_items: list[dict[str, Any]] = field(default_factory=list)
+    goal_history: list[dict[str, Any]] = field(default_factory=list)
+    failed_strategies: list[dict[str, Any]] = field(default_factory=list)
+    active_constraints: list[str] = field(default_factory=list)
     conversation_summary: str = ""
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
 
@@ -122,6 +140,8 @@ class WorkingMemoryManager:
         prev_files = list(self.state.recent_files) if preserve_env else []
         prev_folders = list(self.state.recent_folders) if preserve_env else []
         prev_windows = list(self.state.recent_windows) if preserve_env else []
+        prev_observed = list(self.state.observed_items) if preserve_env else []
+        prev_goals = list(self.state.goal_history) if preserve_env else []
         self.state = WorkingMemoryState(
             task_id=task_id,
             active_goal=user_request.strip(),
@@ -135,6 +155,8 @@ class WorkingMemoryManager:
             recent_files=prev_files,
             recent_folders=prev_folders,
             recent_windows=prev_windows,
+            observed_items=prev_observed,
+            goal_history=prev_goals,
         )
         self.save()
         return self.state
@@ -145,18 +167,47 @@ class WorkingMemoryManager:
         modify: bool = False,
         updated_goal: str = "",
     ) -> WorkingMemoryState:
+        cleaned = new_instruction.strip()
         if modify and updated_goal.strip():
             self.state.active_goal = updated_goal.strip()
+            if cleaned and cleaned not in self.state.active_constraints:
+                self.state.active_constraints.append(cleaned[:140])
+                self.state.active_constraints = self.state.active_constraints[-6:]
         elif modify:
-            self.state.active_goal = f"{self.state.active_goal} -> {new_instruction.strip()}".strip(" ->")
+            self.state.active_goal = f"{self.state.active_goal} -> {cleaned}".strip(" ->")
+            if cleaned and cleaned not in self.state.active_constraints:
+                self.state.active_constraints.append(cleaned[:140])
+                self.state.active_constraints = self.state.active_constraints[-6:]
         else:
             if not self.state.active_goal:
-                self.state.active_goal = new_instruction.strip()
+                self.state.active_goal = cleaned
             else:
-                self.state.next_intended_step = new_instruction.strip()
-        self.add_observation(f"Follow-up instruction: {new_instruction.strip()}")
+                self.state.next_intended_step = cleaned
+        self.add_observation(f"Follow-up instruction: {cleaned}")
         self.save()
         return self.state
+
+    def record_goal_outcome(
+        self,
+        task_id: str,
+        goal: str,
+        status: str,
+        summary: str,
+    ) -> None:
+        """Record completed/partial/failed goal decision & artifacts into cross-session goal history."""
+        if not goal.strip():
+            return
+        entry = {
+            "task_id": task_id,
+            "goal": clip_text(goal.strip(), 140, tail_keep=0),
+            "status": status,
+            "summary": clip_text(summary.strip(), 180, tail_keep=0),
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.state.goal_history = [g for g in self.state.goal_history if g.get("task_id") != task_id]
+        self.state.goal_history.insert(0, entry)
+        self.state.goal_history = self.state.goal_history[:10]
+        self.save()
 
     def record_file_artifact(
         self,
@@ -171,11 +222,13 @@ class WorkingMemoryManager:
         p = Path(raw)
         norm = _norm_path_key(str(p))
         ts = datetime.now().isoformat(timespec="microseconds")
+        prov = _infer_provenance(action)
         entry = {
             "path": str(p),
             "name": name or p.name,
             "parent": str(p.parent),
             "action": action,
+            "provenance": prov,
             "timestamp": ts,
             "deleted": action == "deleted",
         }
@@ -184,6 +237,12 @@ class WorkingMemoryManager:
         ]
         self.state.recent_files.insert(0, entry)
         self.state.recent_files = self.state.recent_files[:25]
+        if prov == "observed_existing":
+            self.state.observed_items = [
+                it for it in self.state.observed_items if _norm_path_key(str(it.get("path", ""))) != norm
+            ]
+            self.state.observed_items.insert(0, {**entry, "kind": "file"})
+            self.state.observed_items = self.state.observed_items[:20]
         if action in ("created", "opened", "modified", "renamed", "moved", "copied"):
             fs_ctx = dict(self.state.filesystem_context or {})
             if action == "created":
@@ -209,10 +268,12 @@ class WorkingMemoryManager:
         p = Path(raw)
         norm = _norm_path_key(str(p))
         ts = datetime.now().isoformat(timespec="microseconds")
+        prov = _infer_provenance(action)
         entry = {
             "path": str(p),
             "name": name or p.name or str(p),
             "action": action,
+            "provenance": prov,
             "timestamp": ts,
             "deleted": action == "deleted",
         }
@@ -221,6 +282,12 @@ class WorkingMemoryManager:
         ]
         self.state.recent_folders.insert(0, entry)
         self.state.recent_folders = self.state.recent_folders[:20]
+        if prov == "observed_existing":
+            self.state.observed_items = [
+                it for it in self.state.observed_items if _norm_path_key(str(it.get("path", ""))) != norm
+            ]
+            self.state.observed_items.insert(0, {**entry, "kind": "folder"})
+            self.state.observed_items = self.state.observed_items[:20]
         if action in ("created", "opened", "listed") and p.exists():
             fs_ctx = dict(self.state.filesystem_context or {})
             fs_ctx["current_dir"] = str(p)
@@ -326,14 +393,39 @@ class WorkingMemoryManager:
                 )
             )
         )
+        wants_created = any(w in low for w in ("created", "just made", "i made", "we made", "tayaru"))
+        wants_opened = any(w in low for w in ("just opened", "opened"))
+        wants_previous = any(w in low for w in ("previous one", "earlier one", "before that", "other one"))
+
         if is_generic:
+            if wants_created:
+                created_files = [f for f in files if f.get("provenance") == "created_by_jarvis" or f.get("action") == "created"]
+                created_folders = [d for d in folders if d.get("provenance") == "created_by_jarvis" or d.get("action") == "created"]
+                if kind_hint == "file":
+                    return created_files[0] if created_files else (files[0] if files else None)
+                if kind_hint == "folder":
+                    return created_folders[0] if created_folders else (folders[0] if folders else None)
+                created_all = sorted(created_files + created_folders, key=lambda x: str(x.get("timestamp", "")), reverse=True)
+                if created_all:
+                    return created_all[0]
+            if wants_opened:
+                opened_files = [f for f in files if f.get("provenance") == "opened_by_jarvis" or f.get("action") == "opened"]
+                opened_folders = [d for d in folders if d.get("provenance") == "opened_by_jarvis" or d.get("action") == "opened"]
+                if kind_hint == "file" and opened_files:
+                    return opened_files[0]
+                if kind_hint == "folder" and opened_folders:
+                    return opened_folders[0]
             if kind_hint == "file":
                 if self.state.recent_files and self.state.recent_files[0].get("deleted"):
                     return None
+                if wants_previous and len(files) >= 2:
+                    return files[1]
                 return files[0] if files else None
             if kind_hint == "folder":
                 if self.state.recent_folders and self.state.recent_folders[0].get("deleted"):
                     return None
+                if wants_previous and len(folders) >= 2:
+                    return folders[1]
                 return folders[0] if folders else None
             all_tracked = list(self.state.recent_files) + list(self.state.recent_folders)
             all_tracked.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
@@ -341,6 +433,8 @@ class WorkingMemoryManager:
                 return None
             combined = files + folders
             combined.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+            if wants_previous and len(combined) >= 2:
+                return combined[1]
             return combined[0] if combined else None
 
         # Named / partial match in working memory artifacts
@@ -563,6 +657,13 @@ class WorkingMemoryManager:
         if not ok:
             self.state.errors.append(f"{tool}: {clip_text(summary, 220, tail_keep=80)}")
             self.state.errors = self.state.errors[-6:]
+            self.state.failed_strategies.append({
+                "tool": tool,
+                "args": clip_text(json.dumps(args, ensure_ascii=False), 120, tail_keep=0),
+                "error": clip_text(summary, 180, tail_keep=60),
+                "timestamp": entry["timestamp"],
+            })
+            self.state.failed_strategies = self.state.failed_strategies[-6:]
         self.save()
 
     def add_observation(self, text: str) -> None:
@@ -600,14 +701,21 @@ class WorkingMemoryManager:
             lines.append(f"Done criteria: {st.completion_criteria}")
         if st.current_app:
             lines.append(f"Focused app: {st.current_app} ('{st.current_window[:70]}')")
-        active_files = [f for f in st.recent_files if not f.get("deleted")][:5]
-        if active_files:
-            f_desc = "; ".join(f"{f.get('name')} ({f.get('action')} @ {f.get('timestamp', '')[:19]}): {f.get('path')}" for f in active_files)
-            lines.append(f"Recent files: {f_desc}")
+        active_files = [f for f in st.recent_files if not f.get("deleted")]
+        jarvis_files = [f for f in active_files if (f.get("provenance") or _infer_provenance(str(f.get("action", "")))) != "observed_existing"][:4]
+        observed_files = [f for f in active_files if (f.get("provenance") or _infer_provenance(str(f.get("action", "")))) == "observed_existing"][:4]
+        if jarvis_files:
+            f_desc = "; ".join(f"{f.get('name')} [{f.get('provenance', f.get('action'))}]: {f.get('path')}" for f in jarvis_files)
+            lines.append(f"Files created/opened/modified by JARVIS: {f_desc}")
+        if observed_files:
+            o_desc = "; ".join(f"{f.get('name')} [observed_existing]: {f.get('path')}" for f in observed_files)
+            lines.append(f"Other existing files observed in directory: {o_desc}")
         active_folders = [d for d in st.recent_folders if not d.get("deleted")][:4]
         if active_folders:
-            d_desc = "; ".join(f"{d.get('name')} ({d.get('action')} @ {d.get('timestamp', '')[:19]}): {d.get('path')}" for d in active_folders)
+            d_desc = "; ".join(f"{d.get('name')} [{d.get('provenance', d.get('action'))}]: {d.get('path')}" for d in active_folders)
             lines.append(f"Recent folders: {d_desc}")
+        if st.active_constraints:
+            lines.append("Active goal constraints/updates: " + " | ".join(st.active_constraints[-3:]))
         if st.recent_windows:
             w_desc = "; ".join(f"{w.get('app')} ('{w.get('title', '')[:40]}')" for w in st.recent_windows[:4])
             lines.append(f"Recent windows: {w_desc}")
@@ -624,8 +732,14 @@ class WorkingMemoryManager:
                     f"  {idx}) {act['tool']}({json.dumps(act['args'], ensure_ascii=False)[:90]}) "
                     f"[{act['verification_status']}] -> {act['summary'][:180]}"
                 )
-        if st.errors:
+        if st.failed_strategies:
+            fs_txt = "; ".join(f"{f['tool']}: {f['error'][:90]}" for f in st.failed_strategies[-3:])
+            lines.append(f"Failed strategies to avoid repeating: {fs_txt}")
+        elif st.errors:
             lines.append("Recent errors: " + " | ".join(st.errors[-2:]))
+        if st.goal_history:
+            gh_txt = "; ".join(f"{g['goal'][:50]} [{g['status']}]" for g in st.goal_history[:2])
+            lines.append(f"Recent goal history: {gh_txt}")
         if st.recent_observations:
             lines.append("Observations: " + " | ".join(st.recent_observations[-3:]))
         return "\n".join(lines)

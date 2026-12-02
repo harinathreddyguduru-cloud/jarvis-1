@@ -98,6 +98,7 @@ class JarvisAssistant:
             conversations=self.conversations,
             memory=self.memory,
         )
+        self.cognitive = self.agent_runtime.cognitive
 
         self.microphone = MicrophoneRecorder()
         self.stt = SpeechRecognizer(self.settings, gpu_manager=self.gpu_manager)
@@ -227,7 +228,18 @@ class JarvisAssistant:
         if status_cb:
             status_cb("Understanding request...")
 
-        # Stage 1: Deterministic Fast Path for simple unambiguous operations & explicit session shortcuts
+        # Phase 3 Unified Reasoning Path: whenever local AI reasoning is active, route directly
+        # through CognitiveEngine + AgentRuntime with ZERO keyword/regex command interception.
+        if self.cognitive.has_reasoning_model():
+            return self.agent_runtime.run(
+                task=task,
+                user_text=text,
+                lang_style=lang_style,
+                lang_mode=lang_mode,
+                status_cb=status_cb,
+            )
+
+        # Offline deterministic fallback (used ONLY when local Ollama is unreachable)
         intent = parse_structured_intent(
             text,
             self.context,
@@ -244,7 +256,6 @@ class JarvisAssistant:
             return task
 
         if not intent.handled or not intent.steps:
-            # Stage 2: Continuous Iterative Observe -> Reason -> Act -> Verify AgentRuntime
             return self.agent_runtime.run(
                 task=task,
                 user_text=text,

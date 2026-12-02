@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +22,305 @@ class ToolDefinition:
     supports_rollback: bool = False
     rollback_note: str = ""
     fallback_tool: str = ""
+    # Phase 3 semantic capability metadata (extensible for future capabilities)
+    purpose: str = ""
+    capability_domain: str = ""
+    produces: list[str] = field(default_factory=list)
+    alternatives: list[str] = field(default_factory=list)
+    examples: list[str] = field(default_factory=list)
+
+
+_CAPABILITY_ENRICHMENTS: dict[str, dict[str, Any]] = {
+    "system_setting_get": {
+        "purpose": "Inspect live Windows hardware or OS configuration state before acting or answering questions about audio, display, power, network radios, or storage.",
+        "produces": ["setting_value"],
+        "alternatives": ["system_info", "registry_read", "uia_inspect"],
+        "examples": ["check current speaker level", "why is screen dim", "is bluetooth currently on"],
+    },
+    "system_setting_set": {
+        "purpose": "Adjust Windows settings directly (audio level/mute, screen brightness, dark/light theme, night light, Wi-Fi, Bluetooth, power plan, DND, wallpaper).",
+        "produces": ["updated_os_setting"],
+        "alternatives": ["system_app_open", "uia_click", "registry_modify"],
+        "examples": ["dim the display", "turn speakers down", "reduce eye strain at night", "make it dark mode"],
+    },
+    "diagnose_slow_pc": {
+        "purpose": "Investigate sluggish performance, high resource consumption, heavy background processes, startup clutter, or temporary storage bloat.",
+        "produces": ["diagnostic_report"],
+        "alternatives": ["process_manage", "startup_manage", "system_info", "folder_inspect"],
+        "examples": ["why is my laptop sluggish", "something is slowing down the computer"],
+    },
+    "network_diagnostics": {
+        "purpose": "Check internet connectivity, network interfaces, DNS resolution, or repair network/DNS cache issues.",
+        "produces": ["network_report"],
+        "alternatives": ["system_setting_get", "service_manage", "system_app_open"],
+        "examples": ["pages are not loading", "troubleshoot internet connection"],
+    },
+    "security_status": {
+        "purpose": "Inspect Windows Defender antivirus protection and firewall profile status.",
+        "produces": ["security_report"],
+        "alternatives": ["service_manage", "system_app_open"],
+        "examples": ["is antivirus active", "check PC protection"],
+    },
+    "firewall_control": {
+        "purpose": "Turn a Windows Firewall profile on or off with explicit confirmation.",
+        "produces": ["firewall_state"],
+        "alternatives": ["security_status", "system_app_open"],
+    },
+    "service_manage": {
+        "purpose": "Inspect or control Windows background services safely.",
+        "produces": ["service_state"],
+        "alternatives": ["process_manage", "system_app_open"],
+    },
+    "process_manage": {
+        "purpose": "Inspect running applications/processes by CPU or memory usage, or safely terminate a hung/noisy user process.",
+        "produces": ["process_list"],
+        "alternatives": ["diagnose_slow_pc", "window_manage", "app_close"],
+        "examples": ["what is eating my RAM", "stop the frozen program"],
+    },
+    "startup_manage": {
+        "purpose": "Inspect or change applications configured to launch on Windows sign-in.",
+        "produces": ["startup_list"],
+        "alternatives": ["diagnose_slow_pc", "registry_read"],
+    },
+    "software_manage": {
+        "purpose": "Query installed software, drivers, event logs, scheduled tasks, or install applications via winget.",
+        "produces": ["software_list"],
+        "alternatives": ["file_search", "system_app_open"],
+    },
+    "env_var_manage": {
+        "purpose": "Inspect or update Windows environment variables.",
+        "produces": ["env_var_state"],
+        "alternatives": ["system_app_open"],
+    },
+    "registry_read": {
+        "purpose": "Read and explain a Windows Registry configuration value.",
+        "produces": ["registry_value"],
+        "alternatives": ["registry_search", "system_setting_get"],
+    },
+    "registry_search": {
+        "purpose": "Discover registry keys or values matching a topic.",
+        "produces": ["registry_matches"],
+        "alternatives": ["registry_read"],
+    },
+    "registry_modify": {
+        "purpose": "Update a Windows Registry setting safely with automatic backup and verification.",
+        "produces": ["registry_value"],
+        "alternatives": ["system_setting_set", "system_app_open"],
+    },
+    "registry_rollback": {
+        "purpose": "Restore a saved registry backup.",
+        "produces": ["registry_value"],
+        "alternatives": ["registry_read"],
+    },
+    "uia_inspect": {
+        "purpose": "Inspect interactive buttons, fields, tabs, and visible controls inside an open desktop or browser window.",
+        "produces": ["ui_tree"],
+        "alternatives": ["window_manage", "screenshot"],
+        "examples": ["see what buttons are on screen", "inspect the active window UI"],
+    },
+    "uia_click": {
+        "purpose": "Click or toggle a named control inside a visible application window.",
+        "produces": ["ui_action"],
+        "alternatives": ["uia_inspect", "keyboard_mouse", "window_manage"],
+    },
+    "uia_set_text": {
+        "purpose": "Type text into a named field inside a visible application window.",
+        "produces": ["ui_action"],
+        "alternatives": ["uia_inspect", "keyboard_mouse"],
+    },
+    "window_manage": {
+        "purpose": "Focus, minimize, maximize, restore, snap side-by-side, close, or list open desktop windows.",
+        "produces": ["window_state"],
+        "alternatives": ["window_list", "window_focus", "uia_inspect", "app_close"],
+        "examples": ["arrange two windows side by side", "bring VS Code to front", "list open windows"],
+    },
+    "keyboard_mouse": {
+        "purpose": "Send keyboard typing, hotkeys, mouse clicks, or scroll input to the active window when direct APIs are unavailable.",
+        "produces": ["input_event"],
+        "alternatives": ["uia_click", "uia_set_text", "window_manage"],
+    },
+    "system_app_open": {
+        "purpose": "Launch built-in Windows tools and Settings pages (File Explorer, Settings sections, Task Manager, Terminal, Device Manager, Control Panel, Calculator, Notepad, etc.).",
+        "produces": ["window_state"],
+        "alternatives": ["app_open", "system_setting_set", "folder_open"],
+    },
+    "app_open": {
+        "purpose": "Launch installed user applications by name.",
+        "produces": ["window_state"],
+        "alternatives": ["system_app_open", "file_search", "browser_open"],
+    },
+    "app_close": {
+        "purpose": "Close a running user application safely.",
+        "produces": ["process_closed"],
+        "alternatives": ["window_manage", "process_manage"],
+    },
+    "window_focus": {
+        "purpose": "Bring a specific visible window into foreground focus.",
+        "produces": ["window_state"],
+        "alternatives": ["window_manage", "window_list"],
+    },
+    "window_list": {
+        "purpose": "Observe all currently visible windows on the desktop.",
+        "produces": ["window_list"],
+        "alternatives": ["window_manage", "process_manage"],
+    },
+    "folder_open": {
+        "purpose": "Open a folder in File Explorer (reusing active Explorer session unless a new window is requested).",
+        "produces": ["folder_path", "explorer_window"],
+        "alternatives": ["folder_inspect", "open_item", "file_search"],
+    },
+    "explorer_back": {
+        "purpose": "Navigate backward in the active File Explorer window.",
+        "produces": ["folder_path"],
+        "alternatives": ["folder_open"],
+    },
+    "folder_create": {
+        "purpose": "Create a new directory at a requested or contextual location.",
+        "produces": ["folder_path"],
+        "alternatives": ["folder_inspect", "folder_open"],
+    },
+    "file_open": {
+        "purpose": "Open a file with its associated desktop program.",
+        "produces": ["file_path"],
+        "alternatives": ["file_search", "folder_inspect", "open_item"],
+    },
+    "file_create": {
+        "purpose": "Create a file with optional initial content inside a target folder.",
+        "produces": ["file_path"],
+        "alternatives": ["folder_inspect", "coding_create_and_run"],
+    },
+    "open_item": {
+        "purpose": "Resolve an artifact reference or partial name against working memory and filesystem to open the file, folder, or app.",
+        "produces": ["opened_artifact"],
+        "alternatives": ["file_search", "folder_open", "file_open", "app_open"],
+    },
+    "delete_item": {
+        "purpose": "Safely move a specific file/folder or verified contextual artifact to the Recycle Bin (requires confirmation).",
+        "produces": ["deleted_path"],
+        "alternatives": ["file_search", "folder_inspect"],
+    },
+    "rename_item": {
+        "purpose": "Rename an existing file or folder.",
+        "produces": ["file_path", "folder_path"],
+        "alternatives": ["file_search", "folder_inspect"],
+    },
+    "move_item": {
+        "purpose": "Relocate a file, folder, or matched items from one directory to another (requires confirmation).",
+        "produces": ["moved_paths"],
+        "alternatives": ["copy_item", "file_search", "folder_inspect"],
+    },
+    "copy_item": {
+        "purpose": "Duplicate a file or folder into another directory.",
+        "produces": ["copied_path"],
+        "alternatives": ["move_item", "file_search"],
+    },
+    "file_search": {
+        "purpose": "Find files or directories matching a name, extension, or file category across permitted roots or a given folder.",
+        "produces": ["matched_paths"],
+        "alternatives": ["folder_inspect", "folder_open"],
+    },
+    "folder_inspect": {
+        "purpose": "Examine a directory on disk to count files/folders, filter by type/query, and list real existing paths.",
+        "produces": ["directory_listing", "observed_paths"],
+        "alternatives": ["file_search", "folder_open"],
+    },
+    "file_analyze_cleanup": {
+        "purpose": "Audit a directory non-destructively for temporary files, duplicates, or oversized items.",
+        "produces": ["cleanup_report"],
+        "alternatives": ["folder_inspect", "diagnose_slow_pc"],
+    },
+    "file_delete_candidates": {
+        "purpose": "Send confirmed cleanup candidates to the Recycle Bin.",
+        "produces": ["deleted_paths"],
+        "alternatives": ["file_analyze_cleanup"],
+    },
+    "file_organize": {
+        "purpose": "Sort and group files inside a folder automatically into type-based subfolders.",
+        "produces": ["organized_folder"],
+        "alternatives": ["folder_inspect", "move_item"],
+        "examples": ["tidy up a messy directory", "group photos and documents into subfolders"],
+    },
+    "browser_open": {
+        "purpose": "Open or focus Brave/Edge and navigate to a website or URL (reusing the active window).",
+        "produces": ["browser_state"],
+        "alternatives": ["browser_search", "app_open", "browser_read"],
+    },
+    "browser_search": {
+        "purpose": "Perform a search in Brave/Edge, automatically staying within the active website/tab when appropriate.",
+        "produces": ["search_results", "browser_state"],
+        "alternatives": ["browser_open", "browser_read", "uia_inspect"],
+    },
+    "browser_select_result": {
+        "purpose": "Open the Nth search hit from the current browser search results.",
+        "produces": ["browser_state"],
+        "alternatives": ["browser_search", "browser_open"],
+    },
+    "browser_back": {
+        "purpose": "Step back in the active browser tab's navigation history.",
+        "produces": ["browser_state"],
+        "alternatives": ["browser_open"],
+    },
+    "media_control": {
+        "purpose": "Play, pause, or toggle audio/video playback in the active browser or media window.",
+        "produces": ["media_state"],
+        "alternatives": ["keyboard_mouse", "uia_click", "system_setting_set"],
+    },
+    "browser_read": {
+        "purpose": "Navigate to a web page and extract readable text content for inspection or summarization.",
+        "produces": ["page_text"],
+        "alternatives": ["browser_search", "browser_open"],
+    },
+    "summarize_last_search": {
+        "purpose": "Synthesize previously captured web search results or page text from session context.",
+        "produces": ["summary"],
+        "alternatives": ["browser_search", "browser_read"],
+    },
+    "coding_create_and_run": {
+        "purpose": "Design, write, test, execute, and iteratively debug a software project or script on disk.",
+        "produces": ["project_dir", "test_results"],
+        "alternatives": ["file_create", "folder_create"],
+    },
+    "system_info": {
+        "purpose": "Read overall CPU, RAM, GPU, VRAM, disk, and OS telemetry.",
+        "produces": ["telemetry_snapshot"],
+        "alternatives": ["diagnose_slow_pc", "system_setting_get"],
+    },
+    "screenshot": {
+        "purpose": "Capture an image of the current screen on disk.",
+        "produces": ["file_path"],
+        "alternatives": ["uia_inspect", "window_list"],
+    },
+    "reminder_add": {
+        "purpose": "Schedule a persistent local reminder with date/time parsing.",
+        "produces": ["reminder_record"],
+        "alternatives": ["memory_save"],
+    },
+    "reminder_list": {
+        "purpose": "Retrieve pending, completed, or all saved reminders.",
+        "produces": ["reminder_list"],
+        "alternatives": ["memory_search"],
+    },
+    "reminder_complete": {
+        "purpose": "Mark a specific reminder ID as completed.",
+        "produces": ["reminder_record"],
+        "alternatives": ["reminder_list"],
+    },
+    "reminder_delete": {
+        "purpose": "Remove a saved reminder by ID.",
+        "produces": ["reminder_deleted"],
+        "alternatives": ["reminder_list"],
+    },
+    "memory_save": {
+        "purpose": "Persist a user preference, fact, or ongoing instruction locally in SQLite.",
+        "produces": ["memory_record"],
+        "alternatives": ["reminder_add"],
+    },
+    "memory_search": {
+        "purpose": "Recall saved preferences or facts from local SQLite memory.",
+        "produces": ["memory_matches"],
+        "alternatives": ["reminder_list"],
+    },
+}
 
 
 class ToolRegistry:
@@ -79,6 +379,117 @@ class ToolRegistry:
                 cats.append(t.category)
         return cats
 
+    def discover_capabilities(
+        self,
+        goal_text: str,
+        active_app: str = "",
+        active_site: str = "",
+        active_folder: str = "",
+        extra_categories: set[str] | None = None,
+        used_tools: list[str] | None = None,
+        failed_tools: list[str] | None = None,
+        limit: int = 28,
+    ) -> list[ToolDefinition]:
+        """
+        Capability-driven discovery combining semantic descriptor scoring, active OS/session
+        affinity, failure-recovery alternatives, and full multi-domain representation so JARVIS
+        is never blinded on unfamiliar or indirect user phrasing.
+        """
+        query_tokens = {
+            tok for tok in re.findall(r"[a-zA-Z0-9_]+", f"{goal_text} {active_app} {active_site}".lower())
+            if len(tok) >= 2
+        }
+        used_set = set(used_tools or [])
+        failed_set = set(failed_tools or [])
+        extra_cats = set(extra_categories or ())
+
+        # Collect explicit alternative tools for any failed capability
+        alt_boost: set[str] = set()
+        for ft in failed_set:
+            fdef = self.get(ft)
+            if fdef is not None:
+                if fdef.fallback_tool:
+                    alt_boost.add(fdef.fallback_tool)
+                alt_boost.update(fdef.alternatives)
+
+        scored: list[tuple[float, ToolDefinition]] = []
+        for t in self._tools.values():
+            score = 0.0
+            if t.category in extra_cats:
+                score += 4.5
+            if t.name in used_set:
+                score += 4.0
+            if t.name in alt_boost:
+                score += 6.0
+
+            # Environment affinity
+            if active_app in ("brave", "edge", "chrome") or active_site:
+                if t.category == "Browser & Web":
+                    score += 3.5
+            if active_folder or active_app == "explorer":
+                if t.category == "Files & Storage":
+                    score += 3.5
+            if active_app == "vscode" and t.category == "Coding":
+                score += 3.5
+            if active_app in ("windows_settings", "powershell", "terminal") and t.category in ("Windows Settings", "Diagnostics & Admin"):
+                score += 3.0
+
+            # Semantic text overlap across name, description, purpose, params, produces, and examples
+            profile = " ".join([
+                t.name.replace("_", " "),
+                t.description,
+                t.purpose,
+                " ".join(t.parameters.keys()),
+                " ".join(t.produces),
+                " ".join(t.examples),
+            ]).lower()
+            prof_tokens = set(re.findall(r"[a-zA-Z0-9_]+", profile))
+            overlap = query_tokens & prof_tokens
+            score += len(overlap) * 1.6
+            # Substring stems for partial/morphological matches (e.g. "slow" <-> "sluggish"/"slowing")
+            for qt in query_tokens:
+                if len(qt) >= 4 and qt not in overlap and qt in profile:
+                    score += 0.9
+
+            scored.append((score, t))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+
+        chosen: list[ToolDefinition] = []
+        chosen_names: set[str] = set()
+
+        def _add(td: ToolDefinition) -> None:
+            if td.name not in chosen_names:
+                chosen.append(td)
+                chosen_names.add(td.name)
+
+        # Guarantee minimum representation across active/relevant domains, or across ALL domains on unfamiliar/low-signal requests
+        cat_best: dict[str, float] = {}
+        for sc, td in scored:
+            cat_best[td.category] = max(cat_best.get(td.category, 0.0), sc)
+        max_overall = max(cat_best.values(), default=0.0)
+        unfamiliar_fallback = max_overall < 2.5
+
+        core_always = {"UI & Desktop Interaction", "Applications"}
+        for cat in self.list_categories():
+            include_cat = unfamiliar_fallback or (cat in core_always) or (cat in extra_cats) or (cat_best.get(cat, 0.0) >= 1.5)
+            if include_cat:
+                cat_candidates = [td for _sc, td in scored if td.category == cat]
+                if cat_candidates:
+                    _add(cat_candidates[0])
+
+        # Fill remaining budget with highest-scoring tools from relevant/expanded domains (or all if unfamiliar)
+        for sc, td in scored:
+            if len(chosen) >= max(len(chosen), limit):
+                break
+            if unfamiliar_fallback or (td.category in core_always) or (td.category in extra_cats) or (sc >= 1.5) or (td.name in alt_boost) or (td.name in used_set):
+                _add(td)
+
+        # Keep catalog order grouped nicely for readable prompt formatting
+        order = {t.name: i for i, t in enumerate(self._tools.values())}
+        chosen.sort(key=lambda t: order.get(t.name, 999))
+        return chosen
+
     def select_relevant_tools(
         self,
         goal_text: str,
@@ -87,73 +498,44 @@ class ToolRegistry:
         active_folder: str = "",
         extra_categories: set[str] | None = None,
         used_tools: list[str] | None = None,
+        failed_tools: list[str] | None = None,
     ) -> list[ToolDefinition]:
-        """Select a focused, dynamically budgeted subset of tools relevant to the active task & OS state."""
-        low = f"{goal_text} {active_app} {active_site}".lower()
-        chosen_cats: set[str] = {"UI & Desktop Interaction", "Applications"}
-        if extra_categories:
-            chosen_cats.update(extra_categories)
+        """Select capabilities using semantic discovery and full-domain representation."""
+        return self.discover_capabilities(
+            goal_text=goal_text,
+            active_app=active_app,
+            active_site=active_site,
+            active_folder=active_folder,
+            extra_categories=extra_categories,
+            used_tools=used_tools,
+            failed_tools=failed_tools,
+        )
 
-        # Always keep Browser & Web if browser/site is active or web terms appear
-        if active_app in ("brave", "edge", "chrome") or active_site or any(
-            k in low for k in (
-                "browser", "brave", "edge", "youtube", "google", "github", "wikipedia",
-                "search", "web", "url", "http", "tab", "video", "trailer", "news",
-                "article", "page", "site", "pause", "play", "watch", "back",
-            )
-        ):
-            chosen_cats.add("Browser & Web")
+    def get_recovery_alternatives(self, failed_tool: str, error_text: str = "") -> list[ToolDefinition]:
+        """Return distinct alternative capabilities sorted by recovery utility for a failed tool."""
+        failed = self.get(failed_tool)
+        if failed is None:
+            return []
+        ordered_names: list[str] = []
+        for cand in [*failed.alternatives, failed.fallback_tool]:
+            if cand and cand != failed_tool and cand not in ordered_names:
+                ordered_names.append(cand)
+        err_low = (error_text or "").lower()
+        if any(w in err_low for w in ("not found", "does not exist", "cannot find", "missing")):
+            for obs_tool in ("folder_inspect", "file_search", "window_list", "uia_inspect"):
+                if obs_tool != failed_tool and obs_tool not in ordered_names:
+                    ordered_names.insert(0, obs_tool)
+        return [t for name in ordered_names if (t := self.get(name)) is not None]
 
-        # Files & Storage
-        if active_folder or active_app == "explorer" or any(
-            k in low for k in (
-                "file", "folder", "dir", "desktop", "documents", "downloads", "pictures",
-                "image", "photo", "picture", "video", "count", "how many", "list", "inspect",
-                "check", "move", "copy", "rename", "delete", "trash", "clean", "organize",
-                "search", "open", "create", "back", "explorer", "it", "that", "there",
-            )
-        ):
-            chosen_cats.add("Files & Storage")
-
-        # Windows Settings / Diagnostics / Admin / Registry
-        if active_app in ("windows_settings", "powershell", "terminal") or any(
-            k in low for k in (
-                "setting", "volume", "mute", "brightness", "dark", "light", "night",
-                "bluetooth", "wifi", "wi-fi", "power", "battery", "wallpaper", "dnd",
-                "slow", "speed", "cpu", "ram", "disk", "memory", "network", "dns",
-                "internet", "firewall", "defender", "service", "process", "kill",
-                "startup", "install", "software", "winget", "driver", "event", "env",
-                "registry", "regedit", "hklm", "hkcu", "display", "resolution", "system",
-            )
-        ):
-            chosen_cats.update({"Windows Settings", "Diagnostics & Admin"})
-            if any(k in low for k in ("registry", "regedit", "hklm", "hkcu", "key")):
-                chosen_cats.add("Windows Registry")
-
-        # Coding
-        if active_app == "vscode" or any(
-            k in low for k in ("code", "python", "script", "project", "program", "bug", "test", "app", "build", "fix", "repo")
-        ):
-            chosen_cats.update({"Coding", "Files & Storage"})
-
-        # Reminders & Memory
-        if any(k in low for k in ("remind", "reminder", "memory", "remember", "preference", "todo", "task")):
-            chosen_cats.add("Reminders & Memory")
-
-        # Include categories of any tools already executed in this workflow so follow-ups stay coherent
-        for ut in (used_tools or []):
-            tdef = self.get(ut)
-            if tdef is not None:
-                chosen_cats.add(tdef.category)
-
-        # If nothing domain-specific triggered (very vague or general request), keep common core categories
-        if len(chosen_cats) <= 2:
-            chosen_cats.update({"Files & Storage", "Browser & Web", "Windows Settings"})
-
-        return [t for t in self._tools.values() if t.category in chosen_cats]
+    def format_capability_directory(self) -> str:
+        """Render concise domain-level capability summary for unfamiliar goal understanding."""
+        by_cat: dict[str, list[str]] = {}
+        for t in self._tools.values():
+            by_cat.setdefault(t.category, []).append(t.name)
+        return "\n".join(f"- {cat}: {', '.join(names)}" for cat, names in by_cat.items())
 
     def format_compact_for_agent(self, tools: list[ToolDefinition]) -> str:
-        """Render ultra-compact schema for selected tools + omitted category list for on-demand expansion."""
+        """Render ultra-compact semantic schema for discovered tools + omitted capability details."""
         selected_names = {t.name for t in tools}
         by_cat: dict[str, list[ToolDefinition]] = {}
         for t in tools:
@@ -167,8 +549,9 @@ class ToolRegistry:
                     f"{k}*" if k in t.required_params else k for k in t.parameters
                 )
                 risk = f"[{t.risk_level.value}] " if t.risk_level != RiskLevel.LOW else ""
-                desc = t.description.split(".", 1)[0][:220]
-                lines.append(f"- {t.name}({params}): {risk}{desc}")
+                summary = (t.purpose or t.description).split(".", 1)[0][:220]
+                alt_hint = f" (alt: {','.join(t.alternatives[:2])})" if t.alternatives else ""
+                lines.append(f"- {t.name}({params}): {risk}{summary}{alt_hint}")
 
         omitted = [c for c in self.list_categories() if all(t.name not in selected_names for t in self._tools.values() if t.category == c)]
         if omitted:
@@ -643,5 +1026,28 @@ class ToolRegistry:
                 risk_level=RiskLevel.LOW,
             ),
         ]
+        domain_map = {
+            "Windows Settings": "system_settings",
+            "Diagnostics & Admin": "diagnostics_admin",
+            "Windows Registry": "windows_registry",
+            "UI & Desktop Interaction": "desktop_ui",
+            "Applications": "apps_windows",
+            "Files & Storage": "filesystem",
+            "Browser & Web": "browser_web",
+            "Coding": "coding",
+            "Reminders & Memory": "memory_reminders",
+        }
         for item in catalog:
+            meta = _CAPABILITY_ENRICHMENTS.get(item.name, {})
+            if meta:
+                if not item.purpose:
+                    item.purpose = str(meta.get("purpose", ""))
+                if not item.produces:
+                    item.produces = list(meta.get("produces", []))
+                if not item.alternatives:
+                    item.alternatives = list(meta.get("alternatives", []))
+                if not item.examples:
+                    item.examples = list(meta.get("examples", []))
+            if not item.capability_domain:
+                item.capability_domain = domain_map.get(item.category, item.category.lower().replace(" ", "_"))
             self.register(item)

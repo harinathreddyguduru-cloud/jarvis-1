@@ -45,7 +45,7 @@ class OllamaClient:
 
     def is_running(self) -> bool:
         try:
-            with httpx.Client(timeout=3.0) as client:
+            with httpx.Client(timeout=httpx.Timeout(1.0, connect=0.5)) as client:
                 resp = client.get(f"{self.base_url}/api/tags")
                 return resp.status_code == 200
         except httpx.HTTPError:

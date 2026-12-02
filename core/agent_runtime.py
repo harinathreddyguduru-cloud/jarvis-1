@@ -12,8 +12,8 @@ from typing import Any, Callable
 
 from ai.model_manager import ModelManager
 from ai.ollama_client import OllamaCancelled, OllamaError
-from ai.prompts import AGENT_RUNTIME_SYSTEM_PROMPT, JARVIS_PERSONA_PROMPT
 from core.context_budget import ContextBudgetManager, clip_text
+from core.intelligence import CognitiveDecision, CognitiveEngine, extract_json_object
 from core.session_engine import ContinuousSessionEngine
 from core.speech_formatter import format_spoken_response
 from core.task_manager import JarvisTask, StepStatus, TaskManager, TaskStep, TaskStatus
@@ -54,17 +54,7 @@ def _action_signature(tool_name: str, norm_args: dict[str, Any]) -> str:
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    s, e = text.find("{"), text.rfind("}")
-    if s != -1 and e != -1 and e > s:
-        text = text[s : e + 1]
-    obj = json.loads(text)
-    if not isinstance(obj, dict):
-        raise ValueError("Model response JSON must be an object.")
-    return obj
+    return extract_json_object(raw)
 
 
 @dataclass
@@ -110,6 +100,14 @@ class AgentRuntime:
         self.conversations = conversations
         self.memory = memory
         self.last_action_history: list[tuple[str, dict[str, Any], str]] = []
+        self.cognitive = CognitiveEngine(
+            settings=settings,
+            model_manager=model_manager,
+            tool_registry=tool_registry,
+            working_memory=working_memory,
+            conversations=conversations,
+            memory=memory,
+        )
 
     def _state_fingerprint(self) -> str:
         st = self.working_memory.state
@@ -145,80 +143,15 @@ class AgentRuntime:
         if status_cb:
             status_cb("Thinking...")
 
-        lang_rule = (
-            "Reply in crisp, natural Indian English ONLY (zero Telugu words)."
-            if lang_style == "english" or lang_mode == "english"
-            else (
-                "Reply in natural Telugu script."
-                if lang_style == "telugu"
-                else "Reply in natural Andhra Pradesh Roman Telugu + English code-switching."
+        try:
+            reply_txt = self.cognitive.generate_conversational_reply(
+                user_text=user_text,
+                lang_style=lang_style,
+                lang_mode=lang_mode,
+                cancel_event=task.cancel_event,
             )
-        )
-        conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=8)
-        sys_content = (
-            f"{JARVIS_PERSONA_PROMPT}\n"
-            f"CONVERSATIONAL MODE: This is casual conversation or a general-knowledge question. "
-            f"Do NOT mention executing computer tools or fake system checks. "
-            f"Be warm, concise, and genuinely helpful.\n{lang_rule}"
-        )
-        if conv_summary:
-            sys_content += f"\nEarlier conversation summary:\n{clip_text(conv_summary, 700)}"
-
-        messages: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
-        for h in recent_hist:
-            if h.get("role") in ("user", "assistant") and h.get("content"):
-                messages.append({"role": h["role"], "content": str(h["content"])[:500]})
-        if not messages or messages[-1].get("role") != "user" or messages[-1].get("content") != user_text:
-            messages.append({"role": "user", "content": user_text})
-
-        reply_txt = ""
-        model = self.model_manager.resolve_model(role="main")
-        if model:
-            try:
-                self.model_manager.prepare_model(model)
-                num_ctx = int(self.settings.get("ai.max_context_tokens", 8192))
-                raw = self.model_manager.client.chat(
-                    model=model,
-                    messages=messages,
-                    temperature=0.5,
-                    num_ctx=num_ctx,
-                    num_predict=800,
-                    keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
-                    format_json=False,
-                    think=False,
-                    cancel_event=task.cancel_event,
-                    **self.model_manager.chat_kwargs(),
-                )
-                cleaned = (raw or "").strip()
-                if cleaned.startswith("{"):
-                    try:
-                        obj = _extract_json_dict(cleaned)
-                        cleaned = str(obj.get("reply", "")).strip() or cleaned
-                    except Exception:
-                        pass
-                reply_txt = cleaned
-            except OllamaCancelled:
-                return self._finish_cancelled(task, lang_style)
-            except Exception as exc:
-                logger.debug("Conversational LLM call fell back locally: %s", exc)
-
-        if not reply_txt:
-            te = lang_style != "english"
-            low = user_text.lower()
-            if any(w in low for w in ("thank", "dhanyavad")):
-                reply_txt = "You're welcome! Inka emaina help kavalante cheppandi." if te else "You're welcome! Let me know whenever you need anything else."
-            elif any(w in low for w in ("how are you", "ela unn", "bagunn", "em chesthunn", "బాగున్నావా")):
-                reply_txt = (
-                    "Nenu bagunnanu, ready ga unnanu! Meeru ela unnaru? Eeroju em help cheyyali?"
-                    if te
-                    else "I'm doing great and ready to help! How can I assist you today?"
-                )
-            else:
-                reply_txt = (
-                    "Namaskaram! Cheppandi, nenu meeko em help cheyyanu?"
-                    if te
-                    else "Hello! I'm here and ready whenever you need me. How can I help?"
-                )
+        except OllamaCancelled:
+            return self._finish_cancelled(task, lang_style)
 
         task.steps = []
         task.status = TaskStatus.COMPLETED
@@ -231,60 +164,22 @@ class AgentRuntime:
         return task
 
     def _normalize_decision(self, data: dict[str, Any]) -> AgentStepDecision:
-        # Support new AgentRuntime action schema AND backward-compatible legacy planner schema
-        if "action" in data:
-            act = str(data.get("action", "")).strip().lower()
-            if act in ("call_tool", "tool", "execute"):
-                return AgentStepDecision(
-                    action="call_tool",
-                    thought=str(data.get("thought", "")),
-                    step_title=str(data.get("title") or data.get("step_title") or data.get("tool") or "Execute action"),
-                    tool=str(data.get("tool", "")).strip(),
-                    args=dict(data.get("args") or {}),
-                    next_intended=str(data.get("next_intended") or ((data.get("plan") or [""])[0] if isinstance(data.get("plan"), list) else "")),
-                    upcoming_plan=[str(x) for x in (data.get("plan") or data.get("upcoming_plan") or []) if str(x).strip()],
-                )
-            if act == "expand_tools":
-                return AgentStepDecision(
-                    action="expand_tools",
-                    category=str(data.get("category", "")).strip(),
-                )
-            if act == "clarify":
-                return AgentStepDecision(
-                    action="clarify",
-                    reply=str(data.get("reply", "")).strip() or "Please clarify what you would like me to do.",
-                )
-            if act in ("finish", "done", "complete", "chat"):
-                return AgentStepDecision(
-                    action="finish",
-                    reply=str(data.get("reply", "")).strip(),
-                    completion_summary=str(data.get("completion_summary", "")).strip(),
-                )
+        dec = self.cognitive.normalize_decision(data)
+        return AgentStepDecision(
+            action=dec.action,
+            thought=dec.thought,
+            step_title=dec.step_title,
+            tool=dec.tool,
+            args=dec.args,
+            next_intended=dec.next_intended,
+            upcoming_plan=dec.upcoming_plan,
+            category=dec.category,
+            reply=dec.reply,
+            completion_summary=dec.completion_summary,
+            queued_legacy_steps=dec.queued_legacy_steps,
+        )
 
-        # Legacy planner JSON compatibility (`type`: chat | clarify | plan)
-        ptype = str(data.get("type", "")).strip().lower()
-        reply = str(data.get("reply", "")).strip()
-        if ptype == "clarify":
-            return AgentStepDecision(action="clarify", reply=reply or "Please clarify your request.")
-        if ptype == "plan":
-            steps = [s for s in (data.get("steps") or []) if isinstance(s, dict) and s.get("tool")]
-            if steps:
-                first = steps[0]
-                rest = steps[1:]
-                return AgentStepDecision(
-                    action="call_tool",
-                    step_title=str(first.get("title") or first["tool"]),
-                    tool=str(first["tool"]).strip(),
-                    args=dict(first.get("args") or {}),
-                    upcoming_plan=[str(s.get("title") or s.get("tool", "")) for s in rest],
-                    reply=reply,
-                    queued_legacy_steps=rest,
-                )
-        if ptype == "chat" or reply:
-            return AgentStepDecision(action="finish", reply=reply)
-        raise ValueError("Response JSON missing valid 'action' or 'type'.")
-
-    def _validate_decision(self, dec: AgentStepDecision) -> tuple[bool, str]:
+    def _validate_decision(self, dec: AgentStepDecision | CognitiveDecision) -> tuple[bool, str]:
         if dec.action != "call_tool":
             return True, ""
         if not dec.tool:
@@ -292,8 +187,7 @@ class AgentRuntime:
         tdef = self.tool_registry.get(dec.tool)
         if tdef is None:
             return False, f"Unknown tool '{dec.tool}'. Pick an exact registered tool name."
-        ok, err = self.tool_registry.validate_args(dec.tool, dec.args)
-        return ok, err
+        return self.tool_registry.validate_args(dec.tool, dec.args)
 
     def _query_model_step(
         self,
@@ -305,129 +199,21 @@ class AgentRuntime:
         lang_mode: str,
         lang_style: str,
         budgeter: ContextBudgetManager,
-    ) -> AgentStepDecision:
+        failed_tools: list[str] | None = None,
+    ) -> CognitiveDecision:
         used_tools = [s.tool for s in task.steps if s.tool]
-        selected_tools = self.tool_registry.select_relevant_tools(
-            goal_text=f"{user_goal} {self.working_memory.state.active_goal}",
-            active_app=self.working_memory.state.current_app,
-            active_site=self.working_memory.state.browser_context.get("site", ""),
-            active_folder=self.working_memory.state.filesystem_context.get("current_dir", ""),
-            extra_categories=extra_categories,
-            used_tools=used_tools,
-        )
-        tools_text = self.tool_registry.format_compact_for_agent(selected_tools)
-
-        lang_rule = (
-            "USER LANGUAGE: Pure English. Reply in crisp English ONLY (zero Telugu words)."
-            if lang_style == "english" or lang_mode == "english"
-            else "USER LANGUAGE: Natural Andhra Roman Telugu + English code-switching."
-        )
-        sys_prompt = f"{AGENT_RUNTIME_SYSTEM_PROMPT}\n{lang_rule}"
-
-        conv_summary, recent_hist = self.conversations.build_summarized_history(recent_limit=6)
-        rel_memory = self.memory.build_relevant_context(
-            query=user_goal,
-            active_app=self.working_memory.state.current_app,
-        )
-        live_ctx = self.session.build_live_prompt_context()
-        wm_block = self.working_memory.to_prompt_block()
-
-        wm_actions = self.working_memory.state.completed_actions
-        if wm_actions:
-            done_list = ", ".join(
-                f"{a['tool']}({'OK' if a['ok'] else 'FAILED'})" for a in wm_actions[-6:]
-            )
-            last_act = wm_actions[-1]
-            step_prompt = (
-                f"User goal: {user_goal}\n"
-                f"Already executed steps: {done_list}\n"
-                f"Latest result [{last_act['verification_status']}]: {clip_text(last_act['summary'], 450, tail_keep=120)}\n"
-                "Do NOT repeat an already succeeded read-only step or echo status fields. "
-                "Output JSON with 'action'='call_tool' for the NEXT remaining step, or 'action'='finish' if complete."
-            )
-        else:
-            step_prompt = f"User goal: {user_goal}\nSelect your first JSON action."
-        if loop_hint:
-            step_prompt += f"\n\nRuntime guidance:\n{loop_hint}"
-
-        budgeted = budgeter.build_messages(
-            system_prompt=sys_prompt,
-            user_turn=step_prompt,
-            tool_catalog_text=tools_text,
-            working_memory_text=wm_block,
-            live_context_text=live_ctx,
-            memory_text=rel_memory,
-            conversation_summary=conv_summary,
-            recent_history=recent_hist,
-        )
-        if budgeted.overflow_prevented:
-            logger.debug(
-                "ContextBudgeter compacted prompt: %d/%d est tokens (trimmed=%d)",
-                budgeted.estimated_tokens,
-                budgeted.budget_limit,
-                budgeted.trimmed_history_count,
-            )
-
-        num_ctx = int(self.settings.get("ai.max_context_tokens", 8192))
-        keep_alive = str(self.settings.get("ai.keep_alive", "3m"))
-        temp = float(self.settings.get("ai.temperature", 0.3))
-
-        raw = self.model_manager.client.chat(
+        return self.cognitive.decide_next_step(
             model=model,
-            messages=budgeted.messages,
-            temperature=temp,
-            num_ctx=num_ctx,
-            num_predict=600,
-            keep_alive=keep_alive,
-            format_json=True,
-            think=False,
+            user_goal=user_goal,
+            live_context_text=self.session.build_live_prompt_context(),
+            extra_categories=extra_categories,
+            loop_hint=loop_hint,
+            lang_mode=lang_mode,
+            lang_style=lang_style,
+            budgeter=budgeter,
+            used_tools=used_tools,
+            failed_tools=failed_tools,
             cancel_event=task.cancel_event,
-            **self.model_manager.chat_kwargs(),
-        )
-
-        last_err = ""
-        for retry in range(2):
-            try:
-                obj = _extract_json_dict(raw)
-                dec = self._normalize_decision(obj)
-                ok_val, val_err = self._validate_decision(dec)
-                if ok_val:
-                    return dec
-                last_err = val_err
-            except (json.JSONDecodeError, ValueError) as exc:
-                last_err = str(exc)
-
-            if retry == 0 and not task.is_cancelled:
-                repair_msg = (
-                    f"{step_prompt}\n\n"
-                    f"Validation error on previous response: {last_err}.\n"
-                    "Do NOT include keys like 'task_id', 'status', 'next_intended', or 'upcoming_plan'.\n"
-                    "Output ONLY ONE JSON object:\n"
-                    '{"action":"call_tool","tool":"EXACT_TOOL_NAME","args":{...},"title":"short step"}\n'
-                    'OR {"action":"finish","reply":"verified final answer"}\n\n'
-                    f"Valid tools:\n{clip_text(tools_text, 2000, tail_keep=0)}"
-                )
-                raw = self.model_manager.client.chat(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": "Output strict valid JSON starting with {\"action\": \"call_tool\"|\"finish\"|\"clarify\"}."},
-                        {"role": "user", "content": repair_msg},
-                    ],
-                    temperature=0.05,
-                    num_ctx=num_ctx,
-                    num_predict=260,
-                    keep_alive=keep_alive,
-                    format_json=True,
-                    think=False,
-                    cancel_event=task.cancel_event,
-                    **self.model_manager.chat_kwargs(),
-                )
-            else:
-                break
-
-        return AgentStepDecision(
-            action="error",
-            reply=f"Could not parse a valid structured decision after retry ({last_err}).",
         )
 
     def run(
@@ -479,6 +265,7 @@ class AgentRuntime:
         loop_hint = ""
         consecutive_failures = 0
         tool_records: list[tuple[str, bool, Any, str]] = []
+        failed_tools_run: list[str] = []
         queued_legacy_steps: list[dict[str, Any]] = []
         expand_count = 0
 
@@ -519,7 +306,8 @@ class AgentRuntime:
                     next_q = queued_legacy_steps[0]
                     try:
                         decision = self._query_model_step(
-                            model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter
+                            model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter,
+                            failed_tools=failed_tools_run,
                         )
                         queued_legacy_steps.clear()
                     except StopIteration:
@@ -532,7 +320,8 @@ class AgentRuntime:
                         )
                 else:
                     decision = self._query_model_step(
-                        model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter
+                        model, task, goal_for_prompt, extra_categories, loop_hint, lang_mode, lang_style, budgeter,
+                        failed_tools=failed_tools_run,
                     )
                     if decision.queued_legacy_steps:
                         queued_legacy_steps = list(decision.queued_legacy_steps)
@@ -554,6 +343,12 @@ class AgentRuntime:
 
             if task.is_cancelled:
                 return self._finish_cancelled(task, lang_style)
+
+            # Update interpreted goal dynamically when cognitive decision clarifies intent
+            if getattr(decision, "interpreted_goal", ""):
+                goal_for_prompt = decision.interpreted_goal
+                if task.classification in ("MODIFY_GOAL", "CONTINUE"):
+                    self.working_memory.state.active_goal = goal_for_prompt
 
             # Handle expand_tools meta-action without burning task progress
             if decision.action == "expand_tools":
@@ -586,16 +381,27 @@ class AgentRuntime:
             if decision.action == "finish":
                 reply_txt = decision.reply or self._summarize_executed(user_text, tool_records, lang_mode, task=task)
                 all_failed = bool(tool_records) and not any(ok for _, ok, _, _ in tool_records)
+                partial_ok = bool(tool_records) and any(ok for _, ok, _, _ in tool_records) and any(not ok for _, ok, _, _ in tool_records)
                 task.status = TaskStatus.FAILED if (all_failed or (consecutive_failures and not tool_records)) else TaskStatus.COMPLETED
                 task.current_tool = ""
-                task.current_action = "Completed" if task.status == TaskStatus.COMPLETED else "Failed"
+                if task.status == TaskStatus.FAILED:
+                    task.current_action = "Failed"
+                elif partial_ok:
+                    task.current_action = "Partially completed"
+                elif getattr(decision, "turn_mode", "") == "CONVERSATION" and not tool_records:
+                    task.classification = "CHAT"
+                    task.current_action = "Completed"
+                else:
+                    task.current_action = "Completed"
                 task.upcoming_plan = []
                 task.final_response = reply_txt
                 task.spoken_response = format_spoken_response(user_text, task, tool_records, lang_style)
-                self.working_memory.update_plan(status=task.status.value, current_step="Done", next_intended="", upcoming_plan=[])
+                self.working_memory.update_plan(status=task.current_action, current_step="Done", next_intended="", upcoming_plan=[])
+                if tool_records:
+                    self.working_memory.record_goal_outcome(task.task_id, goal_for_prompt, task.current_action, reply_txt)
+                    self.memory.record_task(task.task_id, user_text, task.status.value, reply_txt[:300])
                 self.task_manager.update_task(task)
                 self.conversations.add_message("assistant", reply_txt, language=lang_style)
-                self.memory.record_task(task.task_id, user_text, task.status.value, reply_txt[:300])
                 return task
 
             # 3. DUPLICATE / LOOP-DETECTION & SELF-CORRECTION GUARD
@@ -624,13 +430,21 @@ class AgentRuntime:
                     )
                 self_correction_retries += 1
                 extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
-                loop_hint = (
-                    f"SELF-CORRECTION REQUIRED (REPEAT CALL BLOCKED): You already executed '{decision.tool}' "
-                    f"with args {json.dumps(norm_args, ensure_ascii=False)} (result: [{prev_status}] {clip_text(prev_msg, 180, tail_keep=0)}). "
-                    "Do NOT repeat the exact same call. First inspect directory or window state "
-                    "(e.g., folder_inspect, file_search, window_list, or uia_inspect) or check WorkingMemory paths, "
-                    "choose an alternative approach with updated arguments, OR finish cleanly via action='finish' explaining the outcome."
-                )
+                if prev_status == "OK":
+                    loop_hint = (
+                        f"SELF-CORRECTION REQUIRED (ALREADY COMPLETED): '{decision.tool}' already succeeded and is verified: "
+                        f"{clip_text(prev_msg, 220, tail_keep=0)}. "
+                        "Do NOT repeat it. If the user's goal is satisfied, immediately return action='finish' with your verified summary; "
+                        "otherwise pick a different remaining capability."
+                    )
+                else:
+                    loop_hint = (
+                        f"SELF-CORRECTION REQUIRED (REPEAT CALL BLOCKED): You already executed '{decision.tool}' "
+                        f"with args {json.dumps(norm_args, ensure_ascii=False)} (result: [{prev_status}] {clip_text(prev_msg, 180, tail_keep=0)}). "
+                        "Do NOT repeat the exact same call. First inspect directory or window state "
+                        "(e.g., folder_inspect, file_search, window_list, or uia_inspect) or check WorkingMemory paths, "
+                        "choose an alternative approach with updated arguments, OR finish cleanly via action='finish' explaining the outcome."
+                    )
                 continue
 
             # 4. RECORD STEP & EXECUTE ONE TOOL
@@ -641,6 +455,7 @@ class AgentRuntime:
                 tool=decision.tool,
                 args=decision.args,
                 status=StepStatus.RUNNING,
+                recovery_note=getattr(decision, "recovery_strategy", ""),
             )
             task.steps.append(step)
             task.current_step_index = step_idx
@@ -719,8 +534,12 @@ class AgentRuntime:
             prev_state_fp = new_fp
 
             if not res.ok:
+                if decision.tool not in failed_tools_run:
+                    failed_tools_run.append(decision.tool)
                 no_progress_failures = 1 if (state_progressed and no_progress_failures == 0) else (no_progress_failures + 1)
                 extra_categories.update({"Files & Storage", "UI & Desktop Interaction", "Windows Settings"})
+                for alt_td in self.tool_registry.get_recovery_alternatives(decision.tool, res.summary):
+                    extra_categories.add(alt_td.category)
                 if no_progress_failures >= 2 or consecutive_failures >= 2:
                     if self_correction_retries >= 1:
                         blocker = (
@@ -736,17 +555,9 @@ class AgentRuntime:
                             force_failed=True,
                         )
                     self_correction_retries += 1
-                    loop_hint = (
-                        f"REFLECTION REQUIRED (2nd failure without progress): '{decision.tool}' failed with: "
-                        f"{clip_text(res.summary, 260, tail_keep=80)}. "
-                        "Inspect directory or window state first (folder_inspect, file_search, window_list, or uia_inspect) "
-                        "to try ONE alternative approach, or stop cleanly via action='finish' and explain the exact blocker."
-                    )
+                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, res.summary, is_second_failure=True)
                 else:
-                    loop_hint = (
-                        f"Previous tool '{decision.tool}' FAILED: {clip_text(res.summary, 260, tail_keep=90)}. "
-                        "Inspect directory/window state or choose an alternative tool/arguments, or report the failure honestly via action='finish'."
-                    )
+                    loop_hint = self.cognitive.build_failure_guidance(decision.tool, res.summary, is_second_failure=False)
 
             task.active_app = self.working_memory.state.current_app or task.active_app
             session_bits = [
@@ -817,15 +628,17 @@ class AgentRuntime:
         if reason:
             summary = f"{reason}\n\n{summary}".strip()
         all_failed = force_failed or (bool(tool_records) and not any(ok for _, ok, _, _ in tool_records))
+        partial_ok = (not all_failed) and bool(tool_records) and any(not ok for _, ok, _, _ in tool_records)
         if reason:
             task.error = reason
         task.status = TaskStatus.FAILED if all_failed else TaskStatus.COMPLETED
         task.current_tool = ""
-        task.current_action = "Completed" if not all_failed else "Failed"
+        task.current_action = "Failed" if all_failed else ("Partially completed" if partial_ok else "Completed")
         task.upcoming_plan = []
         task.final_response = summary
         task.spoken_response = format_spoken_response(user_text, task, tool_records, lang_style)
-        self.working_memory.update_plan(status=task.status.value, current_step=task.current_action, next_intended="")
+        self.working_memory.update_plan(status=task.current_action, current_step=task.current_action, next_intended="")
+        self.working_memory.record_goal_outcome(task.task_id, self.working_memory.state.active_goal or user_text, task.current_action, summary)
         self.task_manager.update_task(task)
         self.conversations.add_message("assistant", summary, language=lang_style)
         self.memory.record_task(task.task_id, user_text, task.status.value, summary[:300])
@@ -839,46 +652,10 @@ class AgentRuntime:
         task: JarvisTask | None = None,
         use_llm: bool = True,
     ) -> str:
-        if not tool_records:
-            return "No actions were executed."
-        lines = [
-            f"- {tool} [{'OK' if ok else 'FAILED'}]: {clip_text(summary, 350, tail_keep=100)}"
-            for tool, ok, _, summary in tool_records
-        ]
-        joined = "\n".join(lines)
-        if not use_llm:
-            return joined
-        model = self.model_manager.resolve_model(role="main")
-        if not model:
-            return joined
-        try:
-            raw = self.model_manager.client.chat(
-                model=model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Summarize verified execution steps concisely and honestly in JSON: {\"reply\": \"...\"}",
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Goal: {user_text}\nLanguage: {lang_mode}\nResults:\n{joined}",
-                    },
-                ],
-                temperature=0.2,
-                num_ctx=int(self.settings.get("ai.max_context_tokens", 8192)),
-                num_predict=300,
-                keep_alive=str(self.settings.get("ai.keep_alive", "3m")),
-                format_json=True,
-                think=False,
-                cancel_event=task.cancel_event if task is not None else None,
-                **self.model_manager.chat_kwargs(),
-            )
-            obj = _extract_json_dict(raw)
-            rep = str(obj.get("reply", "")).strip()
-            if rep:
-                return rep
-        except OllamaCancelled:
-            raise
-        except Exception as exc:
-            logger.debug("AgentRuntime summary synthesis fell back to deterministic summary: %s", exc)
-        return joined
+        return self.cognitive.summarize_execution(
+            user_text=user_text,
+            tool_records=tool_records,
+            lang_mode=lang_mode,
+            cancel_event=task.cancel_event if task is not None else None,
+            use_llm=use_llm,
+        )
